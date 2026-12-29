@@ -4,3 +4,14 @@ Cargo.lock
 *.png
 !docs/*.png
 .DS_Store
+
+# Android / Gradle build outputs (keep gradlew & gradle-wrapper.jar committed!)
+/.gradle/
+/build/
+/app/build/
+/local.properties
+/app/src/main/jniLibs/
+*.jks
+*.keystore
+*.apk
+*.aab

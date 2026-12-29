@@ -18,9 +18,11 @@ required-features = ["desktop"]
 default = ["desktop"]
 desktop = ["dep:minifb"]
 wasm = []
+android = ["dep:jni"]
 
 [dependencies]
 minifb = { version = "0.27", optional = true }
+jni = { version = "0.21", optional = true }
 
 [profile.release]
 opt-level = 3

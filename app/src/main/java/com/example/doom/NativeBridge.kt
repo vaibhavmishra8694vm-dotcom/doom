@@ -1,0 +1,60 @@
+package com.example.doom
+
+/**
+ * JNI bridge to the Rust DOOM open-world engine (`libdoom.so`).
+ */
+object NativeBridge {
+    const val KEY_FORWARD = 1 shl 0
+    const val KEY_BACKWARD = 1 shl 1
+    const val KEY_STRAFE_LEFT = 1 shl 2
+    const val KEY_STRAFE_RIGHT = 1 shl 3
+    const val KEY_TURN_LEFT = 1 shl 4
+    const val KEY_TURN_RIGHT = 1 shl 5
+    const val KEY_FIRE = 1 shl 6
+    const val KEY_SPRINT = 1 shl 7
+    const val KEY_JUMP = 1 shl 8
+
+    const val ACTION_CONFIRM = 1
+    const val ACTION_DASH = 2
+    const val ACTION_INTERACT = 3
+    const val ACTION_PAUSE = 4
+    const val ACTION_MAP = 5
+    const val ACTION_RESTART = 6
+    const val ACTION_WEAPON_1 = 7
+    const val ACTION_WEAPON_2 = 8
+    const val ACTION_WEAPON_3 = 9
+    const val ACTION_WEAPON_4 = 10
+
+    const val MODE_TITLE = 0
+    const val MODE_PLAYING = 1
+    const val MODE_WORLD_MAP = 2
+    const val MODE_PAUSED = 3
+    const val MODE_GAME_OVER = 4
+
+    @Volatile
+    private var initialized = false
+
+    init {
+        System.loadLibrary("doom")
+    }
+
+    @Synchronized
+    fun ensureInit(seed: Long) {
+        if (!initialized) {
+            nativeInit(seed)
+            initialized = true
+        }
+    }
+
+    external fun nativeInit(seed: Long)
+    external fun nativeWidth(): Int
+    external fun nativeHeight(): Int
+    external fun nativeSetKeys(mask: Int)
+    external fun nativeTriggerAction(action: Int)
+    external fun nativeAddLook(dx: Float, dy: Float)
+    external fun nativePauseIfPlaying()
+    external fun nativeRestart()
+    external fun nativeStepAndRender(dt: Float, outPixels: IntArray): Int
+    external fun nativePopSound(): Int
+    external fun nativeGetMode(): Int
+}

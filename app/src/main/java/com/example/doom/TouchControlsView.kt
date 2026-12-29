@@ -1,0 +1,442 @@
+package com.example.doom
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.view.MotionEvent
+import android.view.View
+import kotlin.math.hypot
+import kotlin.math.min
+
+/**
+ * Full multitouch game control overlay:
+ * - Left virtual joystick (move / strafe)
+ * - Right-side touch drag to aim (yaw & pitch)
+ * - Buttons: fire, jump, dash, sprint (toggle), weapons 1-4, map, pause, start/restart, SFX mute
+ */
+class TouchControlsView(
+    context: Context,
+    private val audio: DoomAudio
+) : View(context) {
+
+    private enum class BtnId {
+        FIRE, JUMP, DASH, SPRINT, W1, W2, W3, W4, MAP, PAUSE, START_RESTART, RESUME, SFX
+    }
+
+    private data class TouchBtn(
+        val id: BtnId,
+        val label: String,
+        val rect: RectF = RectF(),
+        var isCircle: Boolean = false,
+        var pressed: Boolean = false,
+        var activeHighlight: Boolean = false
+    )
+
+    private val buttons = mutableListOf(
+        TouchBtn(BtnId.FIRE, "FIRE", isCircle = true),
+        TouchBtn(BtnId.JUMP, "JUMP", isCircle = true),
+        TouchBtn(BtnId.DASH, "DASH", isCircle = true),
+        TouchBtn(BtnId.SPRINT, "SPR"),
+        TouchBtn(BtnId.W1, "1"),
+        TouchBtn(BtnId.W2, "2"),
+        TouchBtn(BtnId.W3, "3"),
+        TouchBtn(BtnId.W4, "4"),
+        TouchBtn(BtnId.MAP, "MAP"),
+        TouchBtn(BtnId.PAUSE, "II"),
+        TouchBtn(BtnId.SFX, "SFX"),
+        TouchBtn(BtnId.START_RESTART, "START"),
+        TouchBtn(BtnId.RESUME, "PLAY")
+    )
+
+    private var mode: Int = NativeBridge.MODE_TITLE
+    private var selectedWeapon: Int = 1
+    private var sprintToggled: Boolean = false
+
+    // Joystick state
+    private var joyPointerId: Int = MotionEvent.INVALID_POINTER_ID
+    private var joyCenterX = 0f
+    private var joyCenterY = 0f
+    private var joyKnobX = 0f
+    private var joyKnobY = 0f
+    private var joyRadius = 0f
+    private var joyDx = 0f
+    private var joyDy = 0f
+
+    // Right-side look-drag state
+    private var aimPointerId: Int = MotionEvent.INVALID_POINTER_ID
+    private var aimLastX = 0f
+    private var aimLastY = 0f
+
+    // Active button pointers (supports simultaneous multitouch)
+    private val pointerButtons = HashMap<Int, BtnId>()
+
+    private val density = resources.displayMetrics.density
+    private val lookScale = 1.65f / density.coerceAtLeast(1f)
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * density
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(255, 232, 186)
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.MONOSPACE
+        isFakeBoldText = true
+    }
+
+    fun setGameMode(newMode: Int) {
+        if (mode != newMode) {
+            mode = newMode
+            if (newMode != NativeBridge.MODE_PLAYING) {
+                clearHeldControls()
+            }
+            layoutControls(width, height)
+            invalidate()
+        }
+    }
+
+    fun clearHeldControls() {
+        joyPointerId = MotionEvent.INVALID_POINTER_ID
+        aimPointerId = MotionEvent.INVALID_POINTER_ID
+        joyDx = 0f
+        joyDy = 0f
+        joyKnobX = joyCenterX
+        joyKnobY = joyCenterY
+        pointerButtons.clear()
+        for (b in buttons) b.pressed = false
+        pushKeyMask()
+        invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        layoutControls(w, h)
+    }
+
+    private fun btn(id: BtnId): TouchBtn = buttons.first { it.id == id }
+
+    private fun layoutControls(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        val m = 14f * density
+        val wf = w.toFloat()
+        val hf = h.toFloat()
+
+        // Left virtual joystick
+        joyRadius = min(wf, hf) * 0.165f
+        joyCenterX = m + joyRadius + 8f * density
+        joyCenterY = hf - m - joyRadius - 10f * density
+        if (joyPointerId == MotionEvent.INVALID_POINTER_ID) {
+            joyKnobX = joyCenterX
+            joyKnobY = joyCenterY
+        }
+
+        // Sprint toggle above joystick
+        val sprW = 54f * density
+        val sprH = 34f * density
+        btn(BtnId.SPRINT).rect.set(m, joyCenterY - joyRadius - sprH - 12f * density, m + sprW, joyCenterY - joyRadius - 12f * density)
+
+        // Right-side combat cluster (Fire, Jump, Dash)
+        val fireSize = min(wf, hf) * 0.21f
+        val fireRight = wf - m
+        val fireBottom = hf - m - 8f * density
+        btn(BtnId.FIRE).rect.set(fireRight - fireSize, fireBottom - fireSize, fireRight, fireBottom)
+
+        val smallC = min(wf, hf) * 0.135f
+        val dashRight = fireRight - fireSize - 12f * density
+        btn(BtnId.DASH).rect.set(dashRight - smallC, fireBottom - smallC, dashRight, fireBottom)
+
+        val jumpBottom = fireBottom - fireSize - 12f * density
+        btn(BtnId.JUMP).rect.set(fireRight - smallC, jumpBottom - smallC, fireRight, jumpBottom)
+
+        // Weapon selector bar 1-4 (bottom center)
+        val wb = 40f * density
+        val wh = 34f * density
+        val gap = 6f * density
+        val totalW = wb * 4 + gap * 3
+        val wx0 = (wf - totalW) * 0.5f
+        val wy0 = hf - m - wh
+        listOf(BtnId.W1, BtnId.W2, BtnId.W3, BtnId.W4).forEachIndexed { idx, id ->
+            val x = wx0 + idx * (wb + gap)
+            btn(id).rect.set(x, wy0, x + wb, wy0 + wh)
+            btn(id).activeHighlight = (selectedWeapon == idx + 1)
+        }
+
+        // Top utility strip (avoid covering compass center & minimap corners)
+        val topY = 10f * density
+        val utilH = 32f * density
+        val utilW = 48f * density
+        btn(BtnId.SFX).rect.set(m, topY + 42f * density, m + utilW, topY + 42f * density + utilH)
+        btn(BtnId.MAP).rect.set(wf - m - utilW * 2 - gap - 68f * density, topY, wf - m - utilW - gap - 68f * density, topY + utilH)
+        btn(BtnId.PAUSE).rect.set(wf - m - utilW - 68f * density, topY, wf - m - 68f * density, topY + utilH)
+
+        // Context-sensitive START / RESTART / RESUME buttons
+        val cw = 136f * density
+        val ch = 46f * density
+        when (mode) {
+            NativeBridge.MODE_TITLE -> {
+                // Keep rect centered low so DOOM logo stays clear
+                btn(BtnId.START_RESTART).rect.set((wf - cw) * 0.5f, hf * 0.62f, (wf + cw) * 0.5f, hf * 0.62f + ch)
+            }
+            NativeBridge.MODE_GAME_OVER -> {
+                btn(BtnId.START_RESTART).rect.set((wf - cw) * 0.5f, hf * 0.72f, (wf + cw) * 0.5f, hf * 0.72f + ch)
+            }
+            NativeBridge.MODE_PAUSED -> {
+                btn(BtnId.RESUME).rect.set(wf * 0.5f - cw - 8f * density, hf * 0.64f, wf * 0.5f - 8f * density, hf * 0.64f + ch)
+                btn(BtnId.START_RESTART).rect.set(wf * 0.5f + 8f * density, hf * 0.64f, wf * 0.5f + cw + 8f * density, hf * 0.64f + ch)
+            }
+            NativeBridge.MODE_WORLD_MAP -> {
+                btn(BtnId.START_RESTART).rect.set(wf - m - 88f * density, hf - m - 36f * density, wf - m, hf - m)
+            }
+            else -> {
+                // Quick restart icon tucked next to SFX on left edge
+                btn(BtnId.START_RESTART).rect.set(m, topY + 80f * density, m + utilW, topY + 80f * density + utilH)
+            }
+        }
+    }
+
+    private fun isVisible(id: BtnId): Boolean = when (mode) {
+        NativeBridge.MODE_TITLE -> id == BtnId.START_RESTART || id == BtnId.SFX
+        NativeBridge.MODE_GAME_OVER -> id == BtnId.START_RESTART || id == BtnId.SFX
+        NativeBridge.MODE_PAUSED -> id == BtnId.RESUME || id == BtnId.START_RESTART || id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX
+        NativeBridge.MODE_WORLD_MAP -> id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.START_RESTART
+        else -> id != BtnId.RESUME
+    }
+
+    private fun labelFor(b: TouchBtn): String = when (b.id) {
+        BtnId.START_RESTART -> when (mode) {
+            NativeBridge.MODE_TITLE -> "START"
+            NativeBridge.MODE_PLAYING -> "RST"
+            else -> "RESTART"
+        }
+        BtnId.SFX -> if (audio.muted) "MUTE" else "SFX"
+        BtnId.MAP -> if (mode == NativeBridge.MODE_WORLD_MAP) "CLOSE" else "MAP"
+        else -> b.label
+    }
+
+    private fun hitButton(x: Float, y: Float): TouchBtn? {
+        for (i in buttons.indices.reversed()) {
+            val b = buttons[i]
+            if (!isVisible(b.id)) continue
+            if (b.isCircle) {
+                val r = b.rect.width() * 0.56f
+                if (hypot(x - b.rect.centerX(), y - b.rect.centerY()) <= r) return b
+            } else {
+                val pad = 4f * density
+                if (x >= b.rect.left - pad && x <= b.rect.right + pad &&
+                    y >= b.rect.top - pad && y <= b.rect.bottom + pad
+                ) return b
+            }
+        }
+        return null
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        val idx = event.actionIndex
+
+        when (action) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val pid = event.getPointerId(idx)
+                val x = event.getX(idx)
+                val y = event.getY(idx)
+
+                val hit = hitButton(x, y)
+                if (hit != null) {
+                    pointerButtons[pid] = hit.id
+                    hit.pressed = true
+                    onButtonDown(hit.id)
+                } else if (mode == NativeBridge.MODE_PLAYING &&
+                    joyPointerId == MotionEvent.INVALID_POINTER_ID &&
+                    x < width * 0.42f && y > height * 0.30f
+                ) {
+                    joyPointerId = pid
+                    updateJoystick(x, y)
+                } else if (mode == NativeBridge.MODE_PLAYING &&
+                    aimPointerId == MotionEvent.INVALID_POINTER_ID
+                ) {
+                    aimPointerId = pid
+                    aimLastX = x
+                    aimLastY = y
+                }
+                pushKeyMask()
+                invalidate()
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                for (p in 0 until event.pointerCount) {
+                    val pid = event.getPointerId(p)
+                    val x = event.getX(p)
+                    val y = event.getY(p)
+                    if (pid == joyPointerId) {
+                        updateJoystick(x, y)
+                    } else if (pid == aimPointerId) {
+                        val dx = (x - aimLastX) * lookScale
+                        val dy = (y - aimLastY) * lookScale
+                        aimLastX = x
+                        aimLastY = y
+                        NativeBridge.nativeAddLook(dx, dy)
+                    }
+                }
+                pushKeyMask()
+                invalidate()
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
+                if (action == MotionEvent.ACTION_CANCEL) {
+                    clearHeldControls()
+                } else {
+                    val pid = event.getPointerId(idx)
+                    val bid = pointerButtons.remove(pid)
+                    if (bid != null) {
+                        btn(bid).pressed = false
+                    }
+                    if (pid == joyPointerId) {
+                        joyPointerId = MotionEvent.INVALID_POINTER_ID
+                        joyDx = 0f
+                        joyDy = 0f
+                        joyKnobX = joyCenterX
+                        joyKnobY = joyCenterY
+                    }
+                    if (pid == aimPointerId) {
+                        aimPointerId = MotionEvent.INVALID_POINTER_ID
+                    }
+                    pushKeyMask()
+                    invalidate()
+                }
+            }
+        }
+        return true
+    }
+
+    private fun updateJoystick(x: Float, y: Float) {
+        val rawDx = x - joyCenterX
+        val rawDy = y - joyCenterY
+        val dist = hypot(rawDx, rawDy)
+        val clamped = min(dist, joyRadius)
+        if (dist > 0.001f) {
+            joyKnobX = joyCenterX + (rawDx / dist) * clamped
+            joyKnobY = joyCenterY + (rawDy / dist) * clamped
+            joyDx = (rawDx / dist) * (clamped / joyRadius)
+            joyDy = (rawDy / dist) * (clamped / joyRadius)
+        } else {
+            joyKnobX = joyCenterX
+            joyKnobY = joyCenterY
+            joyDx = 0f
+            joyDy = 0f
+        }
+    }
+
+    private fun onButtonDown(id: BtnId) {
+        when (id) {
+            BtnId.DASH -> NativeBridge.nativeTriggerAction(NativeBridge.ACTION_DASH)
+            BtnId.SPRINT -> {
+                sprintToggled = !sprintToggled
+                btn(BtnId.SPRINT).activeHighlight = sprintToggled
+            }
+            BtnId.W1 -> selectWeapon(1, NativeBridge.ACTION_WEAPON_1)
+            BtnId.W2 -> selectWeapon(2, NativeBridge.ACTION_WEAPON_2)
+            BtnId.W3 -> selectWeapon(3, NativeBridge.ACTION_WEAPON_3)
+            BtnId.W4 -> selectWeapon(4, NativeBridge.ACTION_WEAPON_4)
+            BtnId.MAP -> NativeBridge.nativeTriggerAction(NativeBridge.ACTION_MAP)
+            BtnId.PAUSE -> NativeBridge.nativeTriggerAction(NativeBridge.ACTION_PAUSE)
+            BtnId.RESUME -> NativeBridge.nativeTriggerAction(NativeBridge.ACTION_CONFIRM)
+            BtnId.START_RESTART -> {
+                if (mode == NativeBridge.MODE_TITLE || mode == NativeBridge.MODE_GAME_OVER) {
+                    NativeBridge.nativeTriggerAction(NativeBridge.ACTION_CONFIRM)
+                } else {
+                    NativeBridge.nativeRestart()
+                }
+            }
+            BtnId.SFX -> {
+                audio.muted = !audio.muted
+                btn(BtnId.SFX).activeHighlight = audio.muted
+            }
+            BtnId.FIRE, BtnId.JUMP -> Unit // continuous via key mask
+        }
+    }
+
+    private fun selectWeapon(slot: Int, action: Int) {
+        selectedWeapon = slot
+        NativeBridge.nativeTriggerAction(action)
+        listOf(BtnId.W1, BtnId.W2, BtnId.W3, BtnId.W4).forEachIndexed { idx, id ->
+            btn(id).activeHighlight = (idx + 1 == slot)
+        }
+    }
+
+    private fun pushKeyMask() {
+        var mask = 0
+        val dead = 0.22f
+        if (joyDy < -dead) mask = mask or NativeBridge.KEY_FORWARD
+        if (joyDy > dead) mask = mask or NativeBridge.KEY_BACKWARD
+        if (joyDx < -dead) mask = mask or NativeBridge.KEY_STRAFE_LEFT
+        if (joyDx > dead) mask = mask or NativeBridge.KEY_STRAFE_RIGHT
+        if (btn(BtnId.FIRE).pressed) mask = mask or NativeBridge.KEY_FIRE
+        if (btn(BtnId.JUMP).pressed) mask = mask or NativeBridge.KEY_JUMP
+        if (sprintToggled) mask = mask or NativeBridge.KEY_SPRINT
+        NativeBridge.nativeSetKeys(mask)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+
+        // Draw virtual joystick only during active gameplay
+        if (mode == NativeBridge.MODE_PLAYING) {
+            fillPaint.color = Color.argb(95, 22, 12, 14)
+            canvas.drawCircle(joyCenterX, joyCenterY, joyRadius, fillPaint)
+            strokePaint.color = Color.argb(175, 220, 108, 48)
+            canvas.drawCircle(joyCenterX, joyCenterY, joyRadius, strokePaint)
+
+            // Knob
+            fillPaint.color = if (joyPointerId != MotionEvent.INVALID_POINTER_ID) {
+                Color.argb(200, 255, 138, 46)
+            } else {
+                Color.argb(150, 168, 92, 54)
+            }
+            canvas.drawCircle(joyKnobX, joyKnobY, joyRadius * 0.36f, fillPaint)
+            strokePaint.color = Color.argb(220, 255, 220, 140)
+            canvas.drawCircle(joyKnobX, joyKnobY, joyRadius * 0.36f, strokePaint)
+        }
+
+        // Draw visible buttons
+        for (b in buttons) {
+            if (!isVisible(b.id)) continue
+            val isFire = b.id == BtnId.FIRE
+            val isPrimary = b.id == BtnId.START_RESTART || b.id == BtnId.RESUME
+            val bgAlpha = if (b.pressed) 215 else if (isPrimary) 195 else 125
+            fillPaint.color = when {
+                isFire -> if (b.pressed) Color.argb(230, 255, 76, 32) else Color.argb(155, 184, 38, 28)
+                b.activeHighlight -> Color.argb(190, 198, 92, 34)
+                isPrimary -> Color.argb(bgAlpha, 148, 46, 24)
+                else -> Color.argb(bgAlpha, 26, 16, 18)
+            }
+            strokePaint.color = when {
+                b.pressed || b.activeHighlight -> Color.argb(245, 255, 220, 102)
+                isFire || isPrimary -> Color.argb(225, 255, 136, 54)
+                else -> Color.argb(165, 172, 102, 66)
+            }
+
+            if (b.isCircle) {
+                val r = b.rect.width() * 0.5f
+                canvas.drawCircle(b.rect.centerX(), b.rect.centerY(), r, fillPaint)
+                canvas.drawCircle(b.rect.centerX(), b.rect.centerY(), r, strokePaint)
+            } else {
+                val cr = 6f * density
+                canvas.drawRoundRect(b.rect, cr, cr, fillPaint)
+                canvas.drawRoundRect(b.rect, cr, cr, strokePaint)
+            }
+
+            val label = labelFor(b)
+            textPaint.textSize = when {
+                isFire -> 15f * density
+                isPrimary -> 14f * density
+                else -> 11f * density
+            }
+            val ty = b.rect.centerY() - (textPaint.descent() + textPaint.ascent()) * 0.5f
+            canvas.drawText(label, b.rect.centerX(), ty, textPaint)
+        }
+    }
+}

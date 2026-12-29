@@ -1,6 +1,8 @@
 //! DOOM — Procedural 3D Open-World FPS in pure Rust.
 //! Supports both native desktop execution and WebAssembly (`wasm32-unknown-unknown`).
 
+#[cfg(feature = "android")]
+pub mod android;
 pub mod audio;
 pub mod entities;
 pub mod font;

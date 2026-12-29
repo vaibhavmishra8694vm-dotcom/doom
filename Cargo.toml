@@ -1,0 +1,30 @@
+[package]
+name = "doom"
+version = "0.1.0"
+edition = "2021"
+description = "Procedural 3D open-world FPS game built in pure Rust (Native Desktop & WebAssembly)"
+license = "MIT"
+
+[lib]
+name = "doom"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "doom"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+desktop = ["dep:minifb"]
+wasm = []
+
+[dependencies]
+minifb = { version = "0.27", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false

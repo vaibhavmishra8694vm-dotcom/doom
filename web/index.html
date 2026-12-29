@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DOOM — Open World (Rust + WebAssembly)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0709;
+      --accent: #ff6a26;
+      --muted: #b6a69a;
+      --panel: #161012;
+      --border: #4a2a22;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      background: radial-gradient(circle at 50% 25%, #231012 0%, #0b0709 68%);
+      color: #f4ebe4;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 12px;
+      overflow: hidden;
+    }
+    .frame {
+      position: relative;
+      border: 2px solid var(--border);
+      box-shadow: 0 24px 70px rgba(0, 0, 0, 0.78), 0 0 40px rgba(255, 86, 28, 0.14);
+      background: #000;
+      width: min(96vw, 1120px);
+      aspect-ratio: 16 / 9;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      cursor: crosshair;
+    }
+    .bar {
+      width: min(96vw, 1120px);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 8px 12px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .bar strong { color: #ffd486; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: #ffb178;
+      font-weight: 700;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #ff5b24;
+      box-shadow: 0 0 8px #ff5b24;
+    }
+    button {
+      background: #2b1815;
+      color: #ffd898;
+      border: 1px solid #7d3f2b;
+      padding: 5px 10px;
+      font: inherit;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    button:hover { background: #3e221d; }
+    #loading {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      background: #0e0809;
+      color: #ffbd70;
+      font-size: 15px;
+      letter-spacing: 0.14em;
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <canvas id="screen" width="480" height="270"></canvas>
+    <div id="loading">LOADING RUST ENGINE (doom.wasm)...</div>
+  </div>
+  <div class="bar">
+    <div class="badge"><span class="dot"></span>DOOM · PURE RUST ENGINE</div>
+    <div>
+      <strong>WASD</strong> Move · <strong>Mouse / Arrows</strong> Aim ·
+      <strong>Click / F</strong> Fire · <strong>1-4</strong> Weapons ·
+      <strong>Space</strong> Jump · <strong>C</strong> Dash ·
+      <strong>M</strong> Map · <strong>P</strong> Pause
+    </div>
+    <div>
+      <button id="muteBtn">SFX: ON</button>
+      <button id="fsBtn">FULLSCREEN</button>
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('screen');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const loading = document.getElementById('loading');
+    const muteBtn = document.getElementById('muteBtn');
+    const fsBtn = document.getElementById('fsBtn');
+
+    let audioCtx = null;
+    let muted = false;
+
+    function ensureAudio() {
+      if (!audioCtx && (window.AudioContext || window.webkitAudioContext)) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      }
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+    }
+
+    function playTone(freq, endFreq, dur, type = 'sawtooth', vol = 0.08) {
+      if (muted || !audioCtx) return;
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(24, endFreq), now + dur);
+      gain.gain.setValueAtTime(vol, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + dur);
+    }
+
+    function playNoise(dur, vol = 0.12) {
+      if (muted || !audioCtx) return;
+      const len = Math.floor(audioCtx.sampleRate * dur);
+      const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      }
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      const gain = audioCtx.createGain();
+      gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+      src.connect(gain);
+      gain.connect(audioCtx.destination);
+      src.start();
+    }
+
+    function dispatchSound(id) {
+      switch (id) {
+        case 1: playNoise(0.24, 0.18); playTone(180, 42, 0.22, 'sawtooth', 0.11); break; // shotgun
+        case 2: playNoise(0.08, 0.09); playTone(460, 140, 0.07, 'square', 0.06); break; // rifle
+        case 3: playTone(880, 220, 0.12, 'sawtooth', 0.07); break; // plasma
+        case 4: playNoise(0.32, 0.16); playTone(140, 36, 0.34, 'triangle', 0.12); break; // rocket
+        case 5: playNoise(0.45, 0.22); playTone(120, 26, 0.42, 'sawtooth', 0.14); break; // explosion
+        case 6: playTone(260, 140, 0.08, 'square', 0.06); break; // enemy hurt
+        case 7: playTone(200, 52, 0.24, 'sawtooth', 0.09); break; // enemy die
+        case 8: playTone(160, 68, 0.18, 'sawtooth', 0.10); break; // player hurt
+        case 9: playTone(440, 680, 0.14, 'sine', 0.07); break; // pickup hp
+        case 10: playTone(520, 740, 0.11, 'triangle', 0.06); break; // ammo
+        case 11: playTone(380, 880, 0.28, 'sine', 0.09); break; // relic
+        case 12: playTone(180, 260, 0.22, 'triangle', 0.07); break; // door
+        case 13: playTone(220, 660, 0.52, 'sawtooth', 0.10); playNoise(0.3, 0.12); break; // portal seal
+        case 14: playTone(330, 880, 0.45, 'triangle', 0.09); break; // level up
+        case 15: playNoise(0.14, 0.08); playTone(320, 110, 0.12, 'sine', 0.06); break; // dash
+        case 16: playTone(420, 560, 0.06, 'square', 0.04); break; // weapon switch
+        case 17: playNoise(0.03, 0.02); break; // footstep
+        case 18: playTone(180, 120, 0.05, 'square', 0.04); break; // empty
+        case 19: playTone(98, 42, 0.65, 'sawtooth', 0.15); break; // boss roar
+      }
+    }
+
+    muteBtn.onclick = () => {
+      muted = !muted;
+      muteBtn.textContent = muted ? 'SFX: OFF' : 'SFX: ON';
+    };
+    fsBtn.onclick = () => {
+      document.querySelector('.frame').requestFullscreen?.();
+    };
+
+    async function boot() {
+      const resp = await fetch('./doom.wasm');
+      const bytes = await resp.arrayBuffer();
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      const ex = instance.exports;
+
+      const w = ex.doom_width();
+      const h = ex.doom_height();
+      canvas.width = w;
+      canvas.height = h;
+      const imageData = ctx.createImageData(w, h);
+
+      ex.doom_init(0x20261229);
+      loading.remove();
+
+      const keys = new Set();
+      let mouseFire = false;
+
+      function updateKeyMask() {
+        let mask = 0;
+        if (keys.has('KeyW') || keys.has('ArrowUp')) mask |= 1 << 0;
+        if (keys.has('KeyS') || keys.has('ArrowDown')) mask |= 1 << 1;
+        if (keys.has('KeyA')) mask |= 1 << 2;
+        if (keys.has('KeyD')) mask |= 1 << 3;
+        if (keys.has('ArrowLeft') || keys.has('KeyQ')) mask |= 1 << 4;
+        if (keys.has('ArrowRight') || keys.has('KeyE')) mask |= 1 << 5;
+        if (mouseFire || keys.has('KeyF') || keys.has('ControlLeft')) mask |= 1 << 6;
+        if (keys.has('ShiftLeft') || keys.has('ShiftRight')) mask |= 1 << 7;
+        if (keys.has('Space')) mask |= 1 << 8;
+        ex.doom_set_keys(mask);
+      }
+
+      window.addEventListener('keydown', (e) => {
+        if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Tab'].includes(e.code)) {
+          e.preventDefault();
+        }
+        ensureAudio();
+        const first = !keys.has(e.code);
+        keys.add(e.code);
+        if (first) {
+          if (e.code === 'Enter') ex.doom_trigger_action(1);
+          if (e.code === 'KeyC') ex.doom_trigger_action(2);
+          if (e.code === 'KeyP' || e.code === 'Escape') ex.doom_trigger_action(4);
+          if (e.code === 'KeyM' || e.code === 'Tab') ex.doom_trigger_action(5);
+          if (e.code === 'KeyR') ex.doom_trigger_action(6);
+          if (e.code === 'Digit1') ex.doom_trigger_action(7);
+          if (e.code === 'Digit2') ex.doom_trigger_action(8);
+          if (e.code === 'Digit3') ex.doom_trigger_action(9);
+          if (e.code === 'Digit4') ex.doom_trigger_action(10);
+        }
+        updateKeyMask();
+      });
+
+      window.addEventListener('keyup', (e) => {
+        keys.delete(e.code);
+        updateKeyMask();
+      });
+
+      canvas.addEventListener('mousedown', (e) => {
+        ensureAudio();
+        if (ex.doom_get_mode() === 0) {
+          ex.doom_trigger_action(1);
+        }
+        mouseFire = true;
+        updateKeyMask();
+        if (document.pointerLockElement !== canvas && canvas.requestPointerLock) {
+          canvas.requestPointerLock();
+        }
+      });
+
+      window.addEventListener('mouseup', () => {
+        mouseFire = false;
+        updateKeyMask();
+      });
+
+      window.addEventListener('mousemove', (e) => {
+        if (document.pointerLockElement === canvas) {
+          ex.doom_add_mouse(e.movementX, e.movementY);
+        }
+      });
+
+      let last = performance.now();
+      function frame(now) {
+        const dt = Math.min(0.05, Math.max(0.001, (now - last) / 1000));
+        last = now;
+        const ptr = ex.doom_step_and_render(dt);
+        if (ptr) {
+          const buf = new Uint8ClampedArray(ex.memory.buffer, ptr, w * h * 4);
+          imageData.data.set(buf);
+          ctx.putImageData(imageData, 0, 0);
+        }
+        let sfx = ex.doom_pop_sound();
+        while (sfx !== 0) {
+          dispatchSound(sfx);
+          sfx = ex.doom_pop_sound();
+        }
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    }
+
+    boot().catch((err) => {
+      loading.textContent = 'FAILED TO LOAD doom.wasm: ' + err.message;
+    });
+  </script>
+</body>
+</html>

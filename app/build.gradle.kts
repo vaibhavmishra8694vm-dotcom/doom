@@ -62,6 +62,22 @@ android {
         }
     }
 
+    gradle.taskGraph.whenReady {
+        val wantsRelease = allTasks.any {
+            it.project == project && (it.name.contains("Release") && (it.name.startsWith("assemble") || it.name.startsWith("bundle") || it.name.startsWith("package")))
+        }
+        if (wantsRelease && !hasReleaseSigning) {
+            val missing = buildList {
+                if (keystorePath == null) add("KEYSTORE_PATH")
+                else if (!file(keystorePath).isFile) add("KEYSTORE_PATH (file not found)")
+                if (storePasswordEnv == null) add("STORE_PASSWORD")
+                if (keyAliasEnv == null) add("KEY_ALIAS")
+                if (keyPasswordEnv == null) add("KEY_PASSWORD")
+            }
+            throw GradleException("Refusing to build unsigned release APK; missing: ${missing.joinToString(", ")}")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

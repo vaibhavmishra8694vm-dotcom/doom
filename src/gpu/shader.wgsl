@@ -106,10 +106,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Drive selective bloom cleanly above threshold 1.0.
         rgb = in.color.rgb * 3.2;
     } else {
-        // Subtle procedural edge bevel until full PBR texture maps land
+        // Subtle procedural edge bevel until Step 2 PBR texture maps land
         let edge = min(min(fract(in.uv.x), 1.0 - fract(in.uv.x)), min(fract(in.uv.y), 1.0 - fract(in.uv.y)));
-        let grid = smoothstep(0.0, 0.035, edge);
-        let albedo = in.color.rgb * mix(0.76, 1.0, grid);
+        let grid = smoothstep(0.0, 0.025, edge);
+        let albedo = in.color.rgb * mix(0.90, 1.0, grid);
 
         // Simple per-surface dielectric/metallic approximation before Phase 2 PBR texture maps
         let is_metal_hint = select(0.04, 0.55, abs(albedo.b - albedo.r) < 0.09 && albedo.r > 0.22 && n.y < 0.5);

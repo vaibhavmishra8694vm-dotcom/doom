@@ -8,6 +8,7 @@
 //! - Exposure + ACES filmic tone mapping (manual linear->sRGB only if surface is non-sRGB)
 //! - HUD is strictly composited *after* tone mapping
 
+pub mod buildings;
 pub mod ibl;
 pub mod mat4;
 pub mod mesh;

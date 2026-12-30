@@ -449,7 +449,7 @@ class TouchControlsView(
                 textPaint.textSize = 44f * density
                 canvas.drawText("DOOM 3D", width * 0.5f, height * 0.38f, textPaint)
                 textPaint.textSize = 14f * density
-                canvas.drawText("HDR + IBL + ACES + BLOOM", width * 0.5f, height * 0.46f, textPaint)
+                canvas.drawText("STEP 1: 3D BUILDINGS & STREET PROPS", width * 0.5f, height * 0.46f, textPaint)
             }
             NativeBridge.MODE_PAUSED -> {
                 textPaint.textSize = 32f * density

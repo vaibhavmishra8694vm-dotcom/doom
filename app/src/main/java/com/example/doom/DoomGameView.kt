@@ -164,6 +164,9 @@ class DoomGameView(
         val status = NativeBridge.nativeAttachSurface(holder.surface, w, h)
         Log.i("DOOM-WGPU", "attachSurface($w x $h) -> $status")
         surfaceReady = !status.startsWith("ERR:")
+        if (surfaceReady) {
+            PbrTextureLoader.loadAll(context)
+        }
         val stats = NativeBridge.nativeGetHudStats()
         post {
             onHudUpdate(if (status.startsWith("ERR:")) status else stats)
@@ -177,6 +180,9 @@ class DoomGameView(
                 val status = NativeBridge.nativeAttachSurface(holder.surface, width, height)
                 Log.i("DOOM-WGPU", "surfaceChanged attach($width x $height) -> $status")
                 surfaceReady = !status.startsWith("ERR:")
+                if (surfaceReady) {
+                    PbrTextureLoader.loadAll(context)
+                }
             } else {
                 NativeBridge.nativeResizeSurface(width, height)
             }

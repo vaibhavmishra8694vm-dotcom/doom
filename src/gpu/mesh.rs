@@ -26,17 +26,23 @@ pub struct Vertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
-    /// Linear-ish RGB color + material flag in `.w` (1.0 = standard lit, 0.0 = emissive/unlit)
+    /// Linear-ish RGB color tint + material flag in `.w` (1.0 = standard lit, 0.0 = emissive/unlit)
     pub color: [f32; 4],
+    /// Unit tangent along +U in `.xyz`; handedness (+1/-1) for OpenGL `nor_gl` bitangent in `.w`
+    pub tangent: [f32; 4],
+    /// PBR texture array layer (`0=ground, 1=concrete, 2=brick, 3=metal`)
+    pub mat_id: u32,
 }
 
 impl Vertex {
     pub fn layout() -> wgpu::VertexBufferLayout<'static> {
-        const ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+        const ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
             0 => Float32x3,
             1 => Float32x3,
             2 => Float32x2,
             3 => Float32x4,
+            4 => Float32x4,
+            5 => Uint32,
         ];
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
@@ -47,13 +53,131 @@ impl Vertex {
 }
 
 pub const LAVA_DEPTH: f32 = -0.14;
+/// World-space UV density: 1 full 512x512 texture tile per 2 world units.
+pub const UV_WORLD_SCALE: f32 = 0.5;
 
 use super::buildings::{
     emit_barrel, emit_building_face, emit_door_frame, emit_pine_tree, emit_roof_details,
     emit_street_lamp, push_box_closed, push_octahedron, push_prism, Face,
 };
+use super::pbr::{MAT_BRICK, MAT_CONCRETE, MAT_GROUND, MAT_METAL};
 
 #[inline]
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if l < 1e-6 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [v[0] / l, v[1] / l, v[2] / l]
+    }
+}
+
+#[inline]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Compute orthogonal unit tangent along `+U` and handedness (`+1/-1`) so
+/// `B_up = cross(N, T) * tangent.w` aligns with OpenGL `nor_gl` `+Y` (which is `-V`).
+#[inline]
+pub(crate) fn compute_tangent(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p3: [f32; 3],
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    uv3: [f32; 2],
+    normal: [f32; 3],
+) -> [f32; 4] {
+    let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    let e2 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+    let du1 = uv1[0] - uv0[0];
+    let dv1 = -(uv1[1] - uv0[1]); // OpenGL image +Y is -V
+    let du2 = uv3[0] - uv0[0];
+    let dv2 = -(uv3[1] - uv0[1]);
+    let det = du1 * dv2 - du2 * dv1;
+    let (raw_t, raw_b) = if det.abs() > 1e-8 {
+        let inv = 1.0 / det;
+        (
+            [
+                (dv2 * e1[0] - dv1 * e2[0]) * inv,
+                (dv2 * e1[1] - dv1 * e2[1]) * inv,
+                (dv2 * e1[2] - dv1 * e2[2]) * inv,
+            ],
+            [
+                (-du2 * e1[0] + du1 * e2[0]) * inv,
+                (-du2 * e1[1] + du1 * e2[1]) * inv,
+                (-du2 * e1[2] + du1 * e2[2]) * inv,
+            ],
+        )
+    } else {
+        let fallback_t = if normal[1].abs() > 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            cross3([0.0, 1.0, 0.0], normal)
+        };
+        (fallback_t, cross3(normal, fallback_t))
+    };
+    let n = normalize3(normal);
+    let ndt = dot3(n, raw_t);
+    let ortho_t = normalize3([
+        raw_t[0] - n[0] * ndt,
+        raw_t[1] - n[1] * ndt,
+        raw_t[2] - n[2] * ndt,
+    ]);
+    let handed = if dot3(cross3(n, ortho_t), raw_b) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    [ortho_t[0], ortho_t[1], ortho_t[2], handed]
+}
+
+/// Tag all vertices emitted since `start` with a specific PBR material array layer.
+#[inline]
+pub(crate) fn tag_mat_range(verts: &mut [Vertex], start: usize, mat_id: u32) {
+    for v in &mut verts[start..] {
+        v.mat_id = mat_id;
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_quad_uv(
+    verts: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3],
+    normal: [f32; 3],
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    uv2: [f32; 2],
+    uv3: [f32; 2],
+    color: [f32; 4],
+    mat_id: u32,
+) {
+    let tangent = compute_tangent(p0, p1, p3, uv0, uv1, uv3, normal);
+    let base = verts.len() as u32;
+    verts.push(Vertex { pos: p0, normal, uv: uv0, color, tangent, mat_id });
+    verts.push(Vertex { pos: p1, normal, uv: uv1, color, tangent, mat_id });
+    verts.push(Vertex { pos: p2, normal, uv: uv2, color, tangent, mat_id });
+    verts.push(Vertex { pos: p3, normal, uv: uv3, color, tangent, mat_id });
+    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn push_quad(
     verts: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
@@ -65,15 +189,24 @@ pub(crate) fn push_quad(
     uv_max: [f32; 2],
     color: [f32; 4],
 ) {
-    let base = verts.len() as u32;
-    verts.push(Vertex { pos: p0, normal, uv: [0.0, uv_max[1]], color });
-    verts.push(Vertex { pos: p1, normal, uv: [uv_max[0], uv_max[1]], color });
-    verts.push(Vertex { pos: p2, normal, uv: [uv_max[0], 0.0], color });
-    verts.push(Vertex { pos: p3, normal, uv: [0.0, 0.0], color });
-    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    push_quad_uv(
+        verts,
+        indices,
+        p0,
+        p1,
+        p2,
+        p3,
+        normal,
+        [0.0, uv_max[1]],
+        [uv_max[0], uv_max[1]],
+        [uv_max[0], 0.0],
+        [0.0, 0.0],
+        color,
+        MAT_CONCRETE,
+    );
 }
 
-/// Push an axis-aligned 3D box `[x0..x1, y0..y1, z0..z1]`.
+/// Push an axis-aligned 3D box `[x0..x1, y0..y1, z0..z1]` with world-scaled UVs.
 pub fn push_box(
     verts: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
@@ -85,9 +218,9 @@ pub fn push_box(
     z1: f32,
     color: [f32; 4],
 ) {
-    let w = (x1 - x0).max(0.01);
-    let h = (y1 - y0).max(0.01);
-    let d = (z1 - z0).max(0.01);
+    let w = ((x1 - x0).max(0.01)) * UV_WORLD_SCALE;
+    let h = ((y1 - y0).max(0.01)) * UV_WORLD_SCALE;
+    let d = ((z1 - z0).max(0.01)) * UV_WORLD_SCALE;
     // +Y top
     push_quad(verts, indices, [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], [0.0, 1.0, 0.0], [w, d], color);
     // -Z north
@@ -101,13 +234,31 @@ pub fn push_box(
 }
 
 #[inline]
+pub(crate) fn floor_mat_id(floor: FloorTex) -> u32 {
+    match floor {
+        FloorTex::SteelGrate => MAT_METAL,
+        _ => MAT_GROUND,
+    }
+}
+
+#[inline]
+pub(crate) fn wall_mat_id(tex: WallTex) -> u32 {
+    match tex {
+        WallTex::CrimsonBrick | WallTex::MossyRuin => MAT_BRICK,
+        WallTex::SteelBunker | WallTex::DoorSteel => MAT_METAL,
+        _ => MAT_CONCRETE,
+    }
+}
+
+/// Light albedo tint multipliers preserving real PBR texture color & detail.
+#[inline]
 fn floor_color(floor: FloorTex) -> [f32; 4] {
     match floor {
-        FloorTex::AshGround => [0.20, 0.17, 0.17, 1.0],
-        FloorTex::DirtRoad => [0.16, 0.15, 0.16, 1.0], // wet-street slate asphalt mood
-        FloorTex::CrimsonFlagstone => [0.26, 0.14, 0.14, 1.0],
-        FloorTex::SteelGrate => [0.22, 0.25, 0.29, 1.0],
-        FloorTex::MossSoil => [0.14, 0.22, 0.14, 1.0],
+        FloorTex::AshGround => [0.82, 0.78, 0.78, 1.0],
+        FloorTex::DirtRoad => [0.76, 0.78, 0.82, 1.0],
+        FloorTex::CrimsonFlagstone => [0.92, 0.62, 0.58, 1.0],
+        FloorTex::SteelGrate => [0.88, 0.92, 0.98, 1.0],
+        FloorTex::MossSoil => [0.58, 0.78, 0.56, 1.0],
         FloorTex::LavaPool => [1.0, 0.36, 0.06, 0.0], // unlit/emissive lava
     }
 }
@@ -115,14 +266,14 @@ fn floor_color(floor: FloorTex) -> [f32; 4] {
 #[inline]
 fn wall_color(tex: WallTex) -> [f32; 4] {
     match tex {
-        WallTex::CrimsonBrick => [0.44, 0.19, 0.16, 1.0],
-        WallTex::ObsidianStone => [0.18, 0.16, 0.24, 1.0],
-        WallTex::SteelBunker => [0.32, 0.36, 0.42, 1.0],
-        WallTex::MossyRuin => [0.28, 0.33, 0.28, 1.0],
-        WallTex::CrackedConcrete => [0.38, 0.36, 0.35, 1.0],
-        WallTex::DoorSteel => [0.52, 0.40, 0.26, 1.0],
-        WallTex::WoodCrate => [0.44, 0.29, 0.16, 1.0],
-        WallTex::RunePillar => [0.28, 0.15, 0.22, 1.0],
+        WallTex::CrimsonBrick => [0.95, 0.72, 0.66, 1.0],
+        WallTex::ObsidianStone => [0.46, 0.44, 0.56, 1.0],
+        WallTex::SteelBunker => [0.92, 0.96, 1.0, 1.0],
+        WallTex::MossyRuin => [0.72, 0.84, 0.68, 1.0],
+        WallTex::CrackedConcrete => [0.90, 0.89, 0.88, 1.0],
+        WallTex::DoorSteel => [1.0, 0.86, 0.66, 1.0],
+        WallTex::WoodCrate => [0.96, 0.68, 0.40, 1.0],
+        WallTex::RunePillar => [0.58, 0.38, 0.52, 1.0],
     }
 }
 
@@ -155,70 +306,98 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cy: i32) -> (Vec<Vertex>, Vec<u3
             match tile.kind {
                 TileKind::Wall { tex, height } => {
                     let col = wall_color(tex);
+                    let mat = wall_mat_id(tex);
+                    let s = UV_WORLD_SCALE;
+                    let start = verts.len();
                     emit_roof_details(&mut verts, &mut indices, world.seed, wx, wy, tex, height, col);
+                    tag_mat_range(&mut verts, start, mat);
 
-                    // Emit side faces & modular building facade details only where neighbor is lower
+                    // Emit side faces with continuous world-space UVs (no stretching on large/tall walls)
                     let h_n = tile_surface_height(world.tile_at(wx, wy - 1).kind);
                     if h_n < height {
-                        push_quad(
+                        push_quad_uv(
                             &mut verts, &mut indices,
                             [x1, h_n, z0], [x0, h_n, z0], [x0, height, z0], [x1, height, z0],
-                            [0.0, 0.0, -1.0], [1.0, height - h_n], col,
+                            [0.0, 0.0, -1.0],
+                            [x1 * s, -h_n * s], [x0 * s, -h_n * s], [x0 * s, -height * s], [x1 * s, -height * s],
+                            col, mat,
                         );
+                        let fs = verts.len();
                         emit_building_face(&mut verts, &mut indices, world, wx, wy, tex, height, h_n, Face::North);
+                        tag_mat_range(&mut verts, fs, mat);
                     }
                     let h_s = tile_surface_height(world.tile_at(wx, wy + 1).kind);
                     if h_s < height {
-                        push_quad(
+                        push_quad_uv(
                             &mut verts, &mut indices,
                             [x0, h_s, z1], [x1, h_s, z1], [x1, height, z1], [x0, height, z1],
-                            [0.0, 0.0, 1.0], [1.0, height - h_s], col,
+                            [0.0, 0.0, 1.0],
+                            [x0 * s, -h_s * s], [x1 * s, -h_s * s], [x1 * s, -height * s], [x0 * s, -height * s],
+                            col, mat,
                         );
+                        let fs = verts.len();
                         emit_building_face(&mut verts, &mut indices, world, wx, wy, tex, height, h_s, Face::South);
+                        tag_mat_range(&mut verts, fs, mat);
                     }
                     let h_w = tile_surface_height(world.tile_at(wx - 1, wy).kind);
                     if h_w < height {
-                        push_quad(
+                        push_quad_uv(
                             &mut verts, &mut indices,
                             [x0, h_w, z0], [x0, h_w, z1], [x0, height, z1], [x0, height, z0],
-                            [-1.0, 0.0, 0.0], [1.0, height - h_w], col,
+                            [-1.0, 0.0, 0.0],
+                            [z0 * s, -h_w * s], [z1 * s, -h_w * s], [z1 * s, -height * s], [z0 * s, -height * s],
+                            col, mat,
                         );
+                        let fs = verts.len();
                         emit_building_face(&mut verts, &mut indices, world, wx, wy, tex, height, h_w, Face::West);
+                        tag_mat_range(&mut verts, fs, mat);
                     }
                     let h_e = tile_surface_height(world.tile_at(wx + 1, wy).kind);
                     if h_e < height {
-                        push_quad(
+                        push_quad_uv(
                             &mut verts, &mut indices,
                             [x1, h_e, z1], [x1, h_e, z0], [x1, height, z0], [x1, height, z1],
-                            [1.0, 0.0, 0.0], [1.0, height - h_e], col,
+                            [1.0, 0.0, 0.0],
+                            [z1 * s, -h_e * s], [z0 * s, -h_e * s], [z0 * s, -height * s], [z1 * s, -height * s],
+                            col, mat,
                         );
+                        let fs = verts.len();
                         emit_building_face(&mut verts, &mut indices, world, wx, wy, tex, height, h_e, Face::East);
+                        tag_mat_range(&mut verts, fs, mat);
                     }
                 }
                 TileKind::Lava => {
                     let col = floor_color(FloorTex::LavaPool);
-                    push_quad(
+                    let s = UV_WORLD_SCALE;
+                    push_quad_uv(
                         &mut verts, &mut indices,
                         [x0, LAVA_DEPTH, z1], [x1, LAVA_DEPTH, z1], [x1, LAVA_DEPTH, z0], [x0, LAVA_DEPTH, z0],
-                        [0.0, 1.0, 0.0], [1.0, 1.0], col,
+                        [0.0, 1.0, 0.0],
+                        [x0 * s, z1 * s], [x1 * s, z1 * s], [x1 * s, z0 * s], [x0 * s, z0 * s],
+                        col, MAT_GROUND,
                     );
                 }
                 TileKind::Empty | TileKind::Door { .. } => {
                     let mut col = floor_color(tile.floor);
                     if ((wx + wy) & 1) == 0 {
-                        col[0] *= 0.92;
-                        col[1] *= 0.92;
-                        col[2] *= 0.92;
+                        col[0] *= 0.94;
+                        col[1] *= 0.94;
+                        col[2] *= 0.94;
                     }
-                    push_quad(
+                    let mat = floor_mat_id(tile.floor);
+                    let s = UV_WORLD_SCALE;
+                    push_quad_uv(
                         &mut verts, &mut indices,
                         [x0, 0.0, z1], [x1, 0.0, z1], [x1, 0.0, z0], [x0, 0.0, z0],
-                        [0.0, 1.0, 0.0], [1.0, 1.0], col,
+                        [0.0, 1.0, 0.0],
+                        [x0 * s, z1 * s], [x1 * s, z1 * s], [x1 * s, z0 * s], [x0 * s, z0 * s],
+                        col, mat,
                     );
 
                     // Raised stone sidewalk curb bordering street tiles (`DirtRoad`), skipped on door thresholds
                     if matches!(tile.kind, TileKind::Empty) && !matches!(tile.floor, FloorTex::DirtRoad) {
-                        let curb = [0.28, 0.27, 0.29, 1.0];
+                        let curb = [0.72, 0.71, 0.74, 1.0];
+                        let cs = verts.len();
                         if matches!(world.tile_at(wx, wy - 1).floor, FloorTex::DirtRoad) {
                             push_box(&mut verts, &mut indices, x0, x1, 0.0, 0.055, z0, z0 + 0.08, curb);
                         }
@@ -231,21 +410,46 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cy: i32) -> (Vec<Vertex>, Vec<u3
                         if matches!(world.tile_at(wx + 1, wy).floor, FloorTex::DirtRoad) {
                             push_box(&mut verts, &mut indices, x1 - 0.08, x1, 0.0, 0.055, z0, z1, curb);
                         }
+                        tag_mat_range(&mut verts, cs, MAT_CONCRETE);
                     }
 
                     // Trench lip walls down to recessed lava neighbors
-                    let lip_col = [0.16, 0.11, 0.10, 1.0];
+                    let lip_col = [0.48, 0.36, 0.32, 1.0];
                     if matches!(world.tile_at(wx, wy - 1).kind, TileKind::Lava) {
-                        push_quad(&mut verts, &mut indices, [x1, LAVA_DEPTH, z0], [x0, LAVA_DEPTH, z0], [x0, 0.0, z0], [x1, 0.0, z0], [0.0, 0.0, -1.0], [1.0, 0.14], lip_col);
+                        push_quad_uv(
+                            &mut verts, &mut indices,
+                            [x1, LAVA_DEPTH, z0], [x0, LAVA_DEPTH, z0], [x0, 0.0, z0], [x1, 0.0, z0],
+                            [0.0, 0.0, -1.0],
+                            [x1 * s, -LAVA_DEPTH * s], [x0 * s, -LAVA_DEPTH * s], [x0 * s, 0.0], [x1 * s, 0.0],
+                            lip_col, MAT_CONCRETE,
+                        );
                     }
                     if matches!(world.tile_at(wx, wy + 1).kind, TileKind::Lava) {
-                        push_quad(&mut verts, &mut indices, [x0, LAVA_DEPTH, z1], [x1, LAVA_DEPTH, z1], [x1, 0.0, z1], [x0, 0.0, z1], [0.0, 0.0, 1.0], [1.0, 0.14], lip_col);
+                        push_quad_uv(
+                            &mut verts, &mut indices,
+                            [x0, LAVA_DEPTH, z1], [x1, LAVA_DEPTH, z1], [x1, 0.0, z1], [x0, 0.0, z1],
+                            [0.0, 0.0, 1.0],
+                            [x0 * s, -LAVA_DEPTH * s], [x1 * s, -LAVA_DEPTH * s], [x1 * s, 0.0], [x0 * s, 0.0],
+                            lip_col, MAT_CONCRETE,
+                        );
                     }
                     if matches!(world.tile_at(wx - 1, wy).kind, TileKind::Lava) {
-                        push_quad(&mut verts, &mut indices, [x0, LAVA_DEPTH, z0], [x0, LAVA_DEPTH, z1], [x0, 0.0, z1], [x0, 0.0, z0], [-1.0, 0.0, 0.0], [1.0, 0.14], lip_col);
+                        push_quad_uv(
+                            &mut verts, &mut indices,
+                            [x0, LAVA_DEPTH, z0], [x0, LAVA_DEPTH, z1], [x0, 0.0, z1], [x0, 0.0, z0],
+                            [-1.0, 0.0, 0.0],
+                            [z0 * s, -LAVA_DEPTH * s], [z1 * s, -LAVA_DEPTH * s], [z1 * s, 0.0], [z0 * s, 0.0],
+                            lip_col, MAT_CONCRETE,
+                        );
                     }
                     if matches!(world.tile_at(wx + 1, wy).kind, TileKind::Lava) {
-                        push_quad(&mut verts, &mut indices, [x1, LAVA_DEPTH, z1], [x1, LAVA_DEPTH, z0], [x1, 0.0, z0], [x1, 0.0, z1], [1.0, 0.0, 0.0], [1.0, 0.14], lip_col);
+                        push_quad_uv(
+                            &mut verts, &mut indices,
+                            [x1, LAVA_DEPTH, z1], [x1, LAVA_DEPTH, z0], [x1, 0.0, z0], [x1, 0.0, z1],
+                            [1.0, 0.0, 0.0],
+                            [z1 * s, -LAVA_DEPTH * s], [z0 * s, -LAVA_DEPTH * s], [z0 * s, 0.0], [z1 * s, 0.0],
+                            lip_col, MAT_CONCRETE,
+                        );
                     }
                 }
             }
@@ -275,9 +479,9 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
             let wy = pty + dy;
             if let TileKind::Door { open } = game.world.tile_at(wx, wy).kind {
                 let slide = open.clamp(0.0, 1.0) * 0.92;
-                // Detect door orientation by checking walls N/S vs E/W
                 let ns_walls = matches!(game.world.tile_at(wx, wy - 1).kind, TileKind::Wall { .. })
                     || matches!(game.world.tile_at(wx, wy + 1).kind, TileKind::Wall { .. });
+                let ds = verts.len();
                 emit_door_frame(verts, indices, wx as f32, wy as f32, ns_walls);
                 let door_col = wall_color(WallTex::DoorSteel);
                 if ns_walls {
@@ -293,6 +497,7 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
                     let x1 = x0 + (1.0 - slide).max(0.08);
                     push_box_closed(verts, indices, x0, x1, 0.0, 1.2, z0, z1, door_col);
                 }
+                tag_mat_range(verts, ds, MAT_METAL);
             }
         }
     }
@@ -308,18 +513,20 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
         let x = prop.x;
         let z = prop.y;
         let bob = (game.time * 3.2 + prop.bob_seed).sin() * 0.06;
+        let ps = verts.len();
         match prop.kind {
             PropKind::Barrel => {
                 emit_barrel(verts, indices, x, z);
+                tag_mat_range(verts, ps, MAT_METAL);
             }
             PropKind::Torch => {
                 let pulse = 0.90 + (game.time * 6.0 + prop.bob_seed).sin() * 0.12;
                 emit_street_lamp(verts, indices, x, z, pulse);
+                tag_mat_range(verts, ps, MAT_METAL);
             }
             PropKind::Portal => {
-                // Multi-tiered gothic obsidian archway + glowing vortex slab
-                let obs = [0.14, 0.10, 0.18, 1.0];
-                let trim = [0.28, 0.22, 0.34, 1.0];
+                let obs = [0.42, 0.34, 0.52, 1.0];
+                let trim = [0.68, 0.58, 0.78, 1.0];
                 push_box_closed(verts, indices, x - 0.80, x - 0.44, 0.0, 0.18, z - 0.26, z + 0.26, trim);
                 push_box_closed(verts, indices, x + 0.44, x + 0.80, 0.0, 0.18, z - 0.26, z + 0.26, trim);
                 push_box_closed(verts, indices, x - 0.72, x - 0.50, 0.18, 1.72, z - 0.20, z + 0.20, obs);
@@ -330,52 +537,51 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
                 push_box_closed(verts, indices, x - 0.18, x + 0.18, 1.70, 2.08, z - 0.28, z + 0.28, trim);
                 let pulse = 0.85 + (game.time * 4.5).sin() * 0.18;
                 push_box_closed(
-                    verts,
-                    indices,
-                    x - 0.50,
-                    x + 0.50,
-                    0.08,
-                    1.72,
-                    z - 0.04,
-                    z + 0.04,
+                    verts, indices,
+                    x - 0.50, x + 0.50, 0.08, 1.72, z - 0.04, z + 0.04,
                     [0.95 * pulse, 0.16, 0.60 * pulse, 0.0],
                 );
+                tag_mat_range(verts, ps, MAT_CONCRETE);
             }
             PropKind::Shrine => {
-                // Stepped cylindrical stone pedestal + floating emerald crystal
-                push_prism(verts, indices, x, z, 0.0, 0.18, 0.36, 0.32, 8, [0.30, 0.32, 0.36, 1.0], true);
-                push_prism(verts, indices, x, z, 0.18, 0.44, 0.26, 0.22, 8, [0.40, 0.42, 0.46, 1.0], true);
+                push_prism(verts, indices, x, z, 0.0, 0.18, 0.36, 0.32, 8, [0.76, 0.78, 0.82, 1.0], true);
+                push_prism(verts, indices, x, z, 0.18, 0.44, 0.26, 0.22, 8, [0.88, 0.90, 0.94, 1.0], true);
                 push_octahedron(verts, indices, x, 0.82 + bob, z, 0.18, 0.30, [0.18, 0.95, 0.54, 0.0]);
+                tag_mat_range(verts, ps, MAT_CONCRETE);
             }
             PropKind::PineTree => {
                 emit_pine_tree(verts, indices, x, z);
+                tag_mat_range(verts, ps, MAT_GROUND);
             }
             PropKind::Medkit => {
-                // Closed white case with raised 3D red cross emblem
-                push_box_closed(verts, indices, x - 0.22, x + 0.22, 0.18 + bob, 0.42 + bob, z - 0.15, z + 0.15, [0.88, 0.90, 0.92, 1.0]);
+                push_box_closed(verts, indices, x - 0.22, x + 0.22, 0.18 + bob, 0.42 + bob, z - 0.15, z + 0.15, [0.95, 0.96, 0.98, 1.0]);
                 push_box_closed(verts, indices, x - 0.04, x + 0.04, 0.22 + bob, 0.38 + bob, z - 0.17, z + 0.17, [0.92, 0.12, 0.12, 0.0]);
                 push_box_closed(verts, indices, x - 0.10, x + 0.10, 0.27 + bob, 0.33 + bob, z - 0.17, z + 0.17, [0.92, 0.12, 0.12, 0.0]);
+                tag_mat_range(verts, ps, MAT_METAL);
             }
             PropKind::AmmoBox => {
-                // Ribbed olive supply crate with clasp band
-                push_box_closed(verts, indices, x - 0.22, x + 0.22, 0.16 + bob, 0.40 + bob, z - 0.16, z + 0.16, [0.30, 0.40, 0.20, 1.0]);
-                push_box_closed(verts, indices, x - 0.24, x + 0.24, 0.38 + bob, 0.44 + bob, z - 0.18, z + 0.18, [0.24, 0.32, 0.16, 1.0]);
-                push_box_closed(verts, indices, x - 0.06, x + 0.06, 0.26 + bob, 0.38 + bob, z - 0.19, z + 0.19, [0.84, 0.68, 0.20, 1.0]);
+                push_box_closed(verts, indices, x - 0.22, x + 0.22, 0.16 + bob, 0.40 + bob, z - 0.16, z + 0.16, [0.64, 0.78, 0.48, 1.0]);
+                push_box_closed(verts, indices, x - 0.24, x + 0.24, 0.38 + bob, 0.44 + bob, z - 0.18, z + 0.18, [0.54, 0.68, 0.40, 1.0]);
+                push_box_closed(verts, indices, x - 0.06, x + 0.06, 0.26 + bob, 0.38 + bob, z - 0.19, z + 0.19, [0.95, 0.78, 0.30, 1.0]);
+                tag_mat_range(verts, ps, MAT_METAL);
             }
             PropKind::ArmorShard => {
                 push_octahedron(verts, indices, x, 0.38 + bob, z, 0.17, 0.24, [0.20, 0.72, 1.0, 0.0]);
+                tag_mat_range(verts, ps, MAT_METAL);
             }
             PropKind::PlasmaCell => {
-                push_prism(verts, indices, x, z, 0.18 + bob, 0.24 + bob, 0.15, 0.15, 8, [0.20, 0.24, 0.30, 1.0], true);
+                push_prism(verts, indices, x, z, 0.18 + bob, 0.24 + bob, 0.15, 0.15, 8, [0.76, 0.80, 0.88, 1.0], true);
                 push_prism(verts, indices, x, z, 0.24 + bob, 0.48 + bob, 0.12, 0.12, 8, [0.16, 0.92, 1.0, 0.0], false);
-                push_prism(verts, indices, x, z, 0.48 + bob, 0.54 + bob, 0.15, 0.15, 8, [0.20, 0.24, 0.30, 1.0], true);
+                push_prism(verts, indices, x, z, 0.48 + bob, 0.54 + bob, 0.15, 0.15, 8, [0.76, 0.80, 0.88, 1.0], true);
+                tag_mat_range(verts, ps, MAT_METAL);
             }
             PropKind::HellCore => {
                 push_octahedron(verts, indices, x, 0.52 + bob, z, 0.22, 0.30, [1.0, 0.78, 0.22, 0.0]);
+                tag_mat_range(verts, ps, MAT_METAL);
             }
             PropKind::Corpse => {
-                // Temporary geometric placeholder until rigged glTF assets arrive
-                push_prism(verts, indices, x, z, 0.0, 0.09, 0.34, 0.26, 6, [0.40, 0.09, 0.09, 1.0], true);
+                push_prism(verts, indices, x, z, 0.0, 0.09, 0.34, 0.26, 6, [0.68, 0.18, 0.18, 1.0], true);
+                tag_mat_range(verts, ps, MAT_GROUND);
             }
         }
     }
@@ -393,10 +599,10 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
             EnemyKind::Boss => 1.85,
         };
         let mut col = match e.kind {
-            EnemyKind::Imp => [0.72, 0.22, 0.16, 1.0],
-            EnemyKind::Stalker => [0.78, 0.74, 0.68, 1.0],
-            EnemyKind::Brute => [0.42, 0.46, 0.52, 1.0],
-            EnemyKind::Boss => [0.64, 0.12, 0.22, 1.0],
+            EnemyKind::Imp => [0.95, 0.36, 0.28, 1.0],
+            EnemyKind::Stalker => [0.92, 0.88, 0.82, 1.0],
+            EnemyKind::Brute => [0.72, 0.78, 0.86, 1.0],
+            EnemyKind::Boss => [0.90, 0.22, 0.34, 1.0],
         };
         let mut eye_col = match e.kind {
             EnemyKind::Imp => [1.0, 0.66, 0.16, 0.0],
@@ -408,11 +614,12 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
             col = [1.0, 0.88, 0.78, 0.0];
             eye_col = [1.0, 1.0, 0.92, 0.0];
         }
-        // Tapered armored torso prism + shoulder collar + head prism + glowing core/eye band
+        let es = verts.len();
         push_prism(verts, indices, e.x, e.y, 0.0, h * 0.46, r * 0.72, r * 0.92, 6, col, true);
         push_prism(verts, indices, e.x, e.y, h * 0.46, h * 0.78, r * 0.98, r * 0.76, 6, col, true);
         push_prism(verts, indices, e.x, e.y, h * 0.78, h, r * 0.56, r * 0.42, 6, col, true);
         push_prism(verts, indices, e.x, e.y, h * 0.84, h * 0.91, r * 0.58, r * 0.56, 6, eye_col, false);
+        tag_mat_range(verts, es, MAT_METAL);
     }
 
     // 4. Projectiles (faceted glowing octahedrons)
@@ -430,6 +637,7 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::pbr::MAT_COUNT;
     use crate::world::World;
 
     fn assert_valid_outward_mesh(verts: &[Vertex], indices: &[u32], label: &str) {
@@ -438,9 +646,16 @@ mod tests {
         assert_eq!(indices.len() % 3, 0, "{label}: indices not multiple of 3");
         for (vi, v) in verts.iter().enumerate() {
             assert!(
-                v.pos.iter().all(|c| c.is_finite()) && v.normal.iter().all(|c| c.is_finite()),
+                v.pos.iter().all(|c| c.is_finite())
+                    && v.normal.iter().all(|c| c.is_finite())
+                    && v.tangent.iter().all(|c| c.is_finite()),
                 "{label}: non-finite vertex at {vi}"
             );
+            let tlen = (v.tangent[0] * v.tangent[0] + v.tangent[1] * v.tangent[1] + v.tangent[2] * v.tangent[2]).sqrt();
+            assert!((tlen - 1.0).abs() < 0.02, "{label}: non-unit tangent at {vi} (len={tlen})");
+            let ortho = (v.tangent[0] * v.normal[0] + v.tangent[1] * v.normal[1] + v.tangent[2] * v.normal[2]).abs();
+            assert!(ortho < 0.02, "{label}: tangent not orthogonal to normal at {vi} (dot={ortho})");
+            assert!(v.mat_id < MAT_COUNT, "{label}: invalid mat_id {} at {vi}", v.mat_id);
         }
         for &idx in indices {
             assert!((idx as usize) < verts.len(), "{label}: out-of-range index {idx}");
@@ -464,7 +679,6 @@ mod tests {
         let world = World::new(0xD00D_2026);
         let (verts, indices) = build_chunk_mesh(&world, 0, 0);
         assert_valid_outward_mesh(&verts, &indices, "chunk(0,0)");
-        // Modular buildings should emit substantially more detail than bare boxes
         assert!(indices.len() / 3 > 100, "expected rich modular chunk geometry");
     }
 

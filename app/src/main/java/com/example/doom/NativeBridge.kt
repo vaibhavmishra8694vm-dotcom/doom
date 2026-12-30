@@ -65,6 +65,13 @@ object NativeBridge {
     external fun nativeSetQuality(level: Int)
     external fun nativeGetQuality(): Int
     external fun nativeGetDrawCalls(): Int
+    external fun nativeUsesAstc(): Boolean
+    external fun nativeUploadPbrAstc(mat: Int, slot: Int, data: ByteArray)
+    external fun nativeUploadPbrRgba(mat: Int, slot: Int, width: Int, height: Int, data: ByteArray)
+    external fun nativeMarkPbrMissing(mat: Int, slot: Int)
+    external fun nativeFinalizePbrTextures()
+    external fun nativeSetMaterialView(mode: Int)
+    external fun nativeGetMaterialView(): Int
     external fun nativeTakeLastPanic(): String
     external fun nativeGetHudStats(): String
 }

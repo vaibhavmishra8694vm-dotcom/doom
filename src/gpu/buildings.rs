@@ -13,7 +13,8 @@ use crate::math::hash2d;
 use crate::textures::WallTex;
 use crate::world::{TileKind, World};
 
-use super::mesh::{push_box, push_quad, Vertex};
+use super::mesh::{compute_tangent, push_box, push_quad, Vertex};
+use super::pbr::MAT_CONCRETE;
 
 /// Axis-aligned wall face direction (normal pointing outward into open air).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +113,8 @@ pub fn push_prism(
             normal: [0.0, 1.0, 0.0],
             uv: [0.5, 0.5],
             color,
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            mat_id: MAT_CONCRETE,
         });
         for i in 0..sides {
             let a = (i as f32 / sides as f32) * TAU;
@@ -121,6 +124,8 @@ pub fn push_prism(
                 normal: [0.0, 1.0, 0.0],
                 uv: [0.5 + c * 0.5, 0.5 + s * 0.5],
                 color,
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                mat_id: MAT_CONCRETE,
             });
         }
         for i in 0..sides {
@@ -158,10 +163,11 @@ pub fn push_octahedron(
         let nz = e1[0] * e2[1] - e1[1] * e2[0];
         let l = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
         let n = [nx / l, ny / l, nz / l];
+        let tangent = compute_tangent(b, c, a, [0.0, 1.0], [1.0, 1.0], [0.5, 0.0], n);
         let base = verts.len() as u32;
-        verts.push(Vertex { pos: a, normal: n, uv: [0.5, 0.0], color });
-        verts.push(Vertex { pos: b, normal: n, uv: [0.0, 1.0], color });
-        verts.push(Vertex { pos: c, normal: n, uv: [1.0, 1.0], color });
+        verts.push(Vertex { pos: a, normal: n, uv: [0.5, 0.0], color, tangent, mat_id: MAT_CONCRETE });
+        verts.push(Vertex { pos: b, normal: n, uv: [0.0, 1.0], color, tangent, mat_id: MAT_CONCRETE });
+        verts.push(Vertex { pos: c, normal: n, uv: [1.0, 1.0], color, tangent, mat_id: MAT_CONCRETE });
         indices.extend_from_slice(&[base, base + 1, base + 2]);
     };
 

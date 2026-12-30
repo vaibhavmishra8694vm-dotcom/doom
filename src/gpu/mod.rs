@@ -12,6 +12,7 @@ pub mod buildings;
 pub mod ibl;
 pub mod mat4;
 pub mod mesh;
+pub mod pbr;
 
 use std::collections::HashMap;
 
@@ -24,6 +25,7 @@ use crate::types::ScreenMode;
 use ibl::{biome_exposure, biome_index, biome_sun_color, biome_sun_dir, srgb_u32_to_linear, IblSet};
 use mat4::{Mat4, Vec3};
 use mesh::{build_chunk_mesh, build_dynamic_mesh, Vertex};
+use pbr::{MaterialTextureSet, MaterialView, RawTextureSource};
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +76,14 @@ impl QualityPreset {
             QualityPreset::Low => 0.0,
             QualityPreset::Medium => 0.24,
             QualityPreset::High => 0.34,
+        }
+    }
+
+    /// Low quality uploads from mip 1 (`256x256`); Medium/High upload full `512x512`.
+    pub fn pbr_start_mip(self) -> usize {
+        match self {
+            QualityPreset::Low => 1,
+            _ => 0,
         }
     }
 }
@@ -183,6 +193,8 @@ pub struct GpuRenderer {
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     ibl: IblSet,
+    pbr: MaterialTextureSet,
+    material_view: MaterialView,
     post_bgl: wgpu::BindGroupLayout,
     post_sampler: wgpu::Sampler,
     bright_buf: wgpu::Buffer,
@@ -315,10 +327,20 @@ impl GpuRenderer {
             wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
         };
 
+        let using_astc = adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+        let required_features = if using_astc {
+            wgpu::Features::TEXTURE_COMPRESSION_ASTC
+        } else {
+            wgpu::Features::empty()
+        };
+        eprintln!("[doom-wgpu] ASTC texture compression supported={using_astc}");
+
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("doom-device"),
-                required_features: wgpu::Features::empty(),
+                required_features,
                 required_limits: limits,
                 memory_hints: wgpu::MemoryHints::Performance,
             },
@@ -375,6 +397,23 @@ impl GpuRenderer {
         // Build per-biome IBL cubemaps + universal BRDF LUT
         let ibl = IblSet::generate(&device, &queue, hdr_enabled, hdr_filterable);
 
+        // Build PBR texture arrays (magenta checker until Android AssetManager or disk loader fills them)
+        #[cfg_attr(target_os = "android", allow(unused_mut))]
+        let mut pbr = MaterialTextureSet::new_empty(
+            &device,
+            &queue,
+            using_astc,
+            QualityPreset::Medium.pbr_start_mip(),
+        );
+        #[cfg(not(target_os = "android"))]
+        {
+            let dir = std::path::Path::new("app/src/main/assets/pbr");
+            if dir.is_dir() {
+                pbr.load_from_disk(dir);
+                pbr.rebuild(&device, &queue, QualityPreset::Medium.pbr_start_mip());
+            }
+        }
+
         // Globals uniform
         let init_globals = GlobalsUniform {
             view_proj: Mat4::identity().0,
@@ -423,7 +462,7 @@ impl GpuRenderer {
 
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("doom-scene-pipeline-layout"),
-            bind_group_layouts: &[&globals_bgl, &ibl.bgl],
+            bind_group_layouts: &[&globals_bgl, &ibl.bgl, &pbr.bgl],
             push_constant_ranges: &[],
         });
 
@@ -676,6 +715,8 @@ impl GpuRenderer {
             globals_buf,
             globals_bg,
             ibl,
+            pbr,
+            material_view: MaterialView::Final,
             post_bgl,
             post_sampler,
             bright_buf,
@@ -852,9 +893,45 @@ impl GpuRenderer {
         self.last_draw_calls
     }
 
+    pub fn material_view(&self) -> MaterialView {
+        self.material_view
+    }
+
+    pub fn set_material_view(&mut self, view: MaterialView) {
+        self.material_view = view;
+    }
+
+    pub fn using_astc(&self) -> bool {
+        self.pbr.using_astc
+    }
+
+    pub fn pbr_status_name(&self) -> &'static str {
+        if self.pbr.missing_count > 0 {
+            "CHK"
+        } else if self.pbr.using_astc {
+            "ASTC"
+        } else {
+            "RGBA"
+        }
+    }
+
+    pub fn set_pbr_source(&mut self, mat: usize, slot: usize, source: RawTextureSource) {
+        self.pbr.set_source(mat, slot, source);
+    }
+
+    pub fn rebuild_pbr_textures(&mut self) {
+        self.pbr
+            .rebuild(&self.device, &self.queue, self.quality.pbr_start_mip());
+    }
+
     pub fn set_quality(&mut self, preset: QualityPreset) {
         if self.quality != preset {
+            let old_mip = self.quality.pbr_start_mip();
             self.quality = preset;
+            if preset.pbr_start_mip() != old_mip {
+                self.pbr
+                    .rebuild(&self.device, &self.queue, preset.pbr_start_mip());
+            }
             if let Some(c) = &self.config {
                 let (w, h) = (c.width, c.height);
                 self.rebuild_size_targets(w, h);
@@ -1062,7 +1139,7 @@ impl GpuRenderer {
             sun_dir: [sun_dir[0], sun_dir[1], sun_dir[2], 0.0],
             sun_color: [sun_col[0], sun_col[1], sun_col[2], 1.0],
             fog_color: [fog_lin[0], fog_lin[1], fog_lin[2], 1.0],
-            fog_params: [14.0, 44.0, 0.0, 0.0],
+            fog_params: [14.0, 44.0, self.material_view as u8 as f32, 0.0],
             muzzle_light: [
                 eye.x + fwd.x * 0.65,
                 eye.y - 0.12,
@@ -1147,6 +1224,7 @@ impl GpuRenderer {
             rpass.set_pipeline(&self.sky_pipeline);
             rpass.set_bind_group(0, &self.globals_bg, &[]);
             rpass.set_bind_group(1, ibl_bg, &[]);
+            rpass.set_bind_group(2, &self.pbr.bind_group, &[]);
             rpass.draw(0..3, 0..1);
             draw_calls += 1;
 
@@ -1154,6 +1232,7 @@ impl GpuRenderer {
             rpass.set_pipeline(&self.scene_pipeline);
             rpass.set_bind_group(0, &self.globals_bg, &[]);
             rpass.set_bind_group(1, ibl_bg, &[]);
+            rpass.set_bind_group(2, &self.pbr.bind_group, &[]);
 
             for chunk in self.chunks.values() {
                 rpass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));

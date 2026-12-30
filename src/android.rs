@@ -7,14 +7,15 @@ use std::panic::{catch_unwind, AssertUnwindSafe, PanicHookInfo};
 use std::ptr::NonNull;
 use std::sync::{Mutex, Once};
 
-use jni::objects::{JClass, JObject, JString};
-use jni::sys::{jfloat, jint, jlong};
+use jni::objects::{JByteArray, JClass, JObject, JString};
+use jni::sys::{jboolean, jfloat, jint, jlong};
 use jni::JNIEnv;
 use raw_window_handle::{
     AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
 
 use crate::game::{Game, InputState};
+use crate::gpu::pbr::{MaterialView, RawTextureSource};
 use crate::gpu::GpuRenderer;
 use crate::types::{ScreenMode, FB_H, FB_W};
 
@@ -561,6 +562,149 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetDrawCalls(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeUsesAstc(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jboolean {
+    jni_guard("nativeUsesAstc", 0, || {
+        let state_opt = lock_state();
+        let ok = state_opt
+            .as_ref()
+            .and_then(|s| s.gpu.as_ref())
+            .map(|g| g.using_astc())
+            .unwrap_or(false);
+        u8::from(ok)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeUploadPbrAstc<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    mat: jint,
+    slot: jint,
+    data: JByteArray<'a>,
+) {
+    jni_guard("nativeUploadPbrAstc", (), || {
+        let bytes = match env.convert_byte_array(&data) {
+            Ok(b) => b,
+            Err(e) => {
+                log_error(&format!("nativeUploadPbrAstc convert_byte_array failed for mat={mat} slot={slot}: {e}"));
+                return;
+            }
+        };
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            if let Some(gpu) = &mut state.gpu {
+                gpu.set_pbr_source(
+                    mat.max(0) as usize,
+                    slot.max(0) as usize,
+                    RawTextureSource::AstcPbmip(bytes),
+                );
+            }
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeUploadPbrRgba<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    mat: jint,
+    slot: jint,
+    width: jint,
+    height: jint,
+    data: JByteArray<'a>,
+) {
+    jni_guard("nativeUploadPbrRgba", (), || {
+        let pixels = match env.convert_byte_array(&data) {
+            Ok(b) => b,
+            Err(e) => {
+                log_error(&format!("nativeUploadPbrRgba convert_byte_array failed for mat={mat} slot={slot}: {e}"));
+                return;
+            }
+        };
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            if let Some(gpu) = &mut state.gpu {
+                gpu.set_pbr_source(
+                    mat.max(0) as usize,
+                    slot.max(0) as usize,
+                    RawTextureSource::Rgba8 {
+                        width: width.max(0) as u32,
+                        height: height.max(0) as u32,
+                        pixels,
+                    },
+                );
+            }
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeMarkPbrMissing(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    mat: jint,
+    slot: jint,
+) {
+    jni_guard("nativeMarkPbrMissing", (), || {
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            if let Some(gpu) = &mut state.gpu {
+                gpu.set_pbr_source(mat.max(0) as usize, slot.max(0) as usize, RawTextureSource::Missing);
+            }
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeFinalizePbrTextures(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    jni_guard("nativeFinalizePbrTextures", (), || {
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            if let Some(gpu) = &mut state.gpu {
+                gpu.rebuild_pbr_textures();
+            }
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeSetMaterialView(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    mode: jint,
+) {
+    jni_guard("nativeSetMaterialView", (), || {
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            if let Some(gpu) = &mut state.gpu {
+                gpu.set_material_view(MaterialView::from_u8(mode.clamp(0, 4) as u8));
+            }
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetMaterialView(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jint {
+    jni_guard("nativeGetMaterialView", 0, || {
+        let state_opt = lock_state();
+        state_opt
+            .as_ref()
+            .and_then(|s| s.gpu.as_ref())
+            .map(|g| g.material_view() as jint)
+            .unwrap_or(0)
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_example_doom_NativeBridge_nativeTakeLastPanic<'a>(
     env: JNIEnv<'a>,
     _class: JClass<'a>,
@@ -579,16 +723,26 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetHudStats<'a>(
         if let Some(state) = state_opt.as_ref() {
             let p = &state.game.player;
             let biome = state.game.world.biome_at(p.x, p.y).name();
-            let (backend, hdr, q) = state
+            let (backend, hdr, q, pbr, mv) = state
                 .gpu
                 .as_ref()
-                .map(|g| (g.backend_name(), g.hdr_status_name(), g.quality().short_name()))
-                .unwrap_or(("NO-GPU", "OFF", "MED"));
+                .map(|g| {
+                    (
+                        g.backend_name(),
+                        g.hdr_status_name(),
+                        g.quality().short_name(),
+                        g.pbr_status_name(),
+                        g.material_view().short_name(),
+                    )
+                })
+                .unwrap_or(("NO-GPU", "OFF", "MED", "CHK", "FIN"));
             format!(
-                "{} HDR:{} Q:{} | {} | HP:{} AR:{} AM:{} | K:{} PRT:{}",
+                "{} {} Q:{} {} MAT:{} | {} | HP:{} AR:{} AM:{} | K:{} PRT:{}",
                 backend,
                 hdr,
                 q,
+                pbr,
+                mv,
                 biome,
                 p.hp.ceil() as i32,
                 p.armor.ceil() as i32,

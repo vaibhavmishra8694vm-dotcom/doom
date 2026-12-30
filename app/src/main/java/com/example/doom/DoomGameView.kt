@@ -1,6 +1,7 @@
 package com.example.doom
 
 import android.content.Context
+import android.os.Debug
 import android.util.Log
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -14,7 +15,8 @@ class DoomGameView(
     private val audio: DoomAudio,
     private val onModeChanged: (Int) -> Unit,
     private val onHudUpdate: (String) -> Unit,
-    private val onFpsUpdate: (Int) -> Unit
+    private val onPerfUpdate: (fps: Int, avgMs: Float, worstMs: Float, javaMb: Int, nativeMb: Int, drawCalls: Int) -> Unit,
+    private val onRustPanic: (String) -> Unit
 ) : SurfaceView(context), SurfaceHolder.Callback {
 
     @Volatile
@@ -23,6 +25,8 @@ class DoomGameView(
     private var surfaceReady = false
     @Volatile
     private var lastMode = -1
+    @Volatile
+    private var perfOverlayEnabled = false
     private var renderThread: Thread? = null
     private var hudTick = 0
 
@@ -30,6 +34,10 @@ class DoomGameView(
         holder.addCallback(this)
         isFocusable = true
         keepScreenOn = true
+    }
+
+    fun setPerfOverlayEnabled(enabled: Boolean) {
+        perfOverlayEnabled = enabled
     }
 
     fun startLoop() {
@@ -51,10 +59,20 @@ class DoomGameView(
         }
     }
 
+    private fun checkRustPanic() {
+        val panicMsg = NativeBridge.nativeTakeLastPanic()
+        if (panicMsg.isNotEmpty()) {
+            Log.e("DOOM-RUST", panicMsg)
+            post { onRustPanic(panicMsg) }
+        }
+    }
+
     private fun runLoop() {
         var lastNs = System.nanoTime()
-        var fpsStartNs = lastNs
-        var fpsFrames = 0
+        var perfStartNs = lastNs
+        var perfFrames = 0
+        var frameSumNs = 0L
+        var frameWorstNs = 0L
         val targetFrameNs = 16_666_667L // ~60 FPS target
 
         while (running) {
@@ -71,7 +89,10 @@ class DoomGameView(
                 continue
             }
 
+            val frameStartNs = System.nanoTime()
             val mode = NativeBridge.nativeStepAndRenderGpu(dt)
+            val frameWorkNs = System.nanoTime() - frameStartNs
+
             if (mode != lastMode) {
                 lastMode = mode
                 post { onModeChanged(mode) }
@@ -86,24 +107,42 @@ class DoomGameView(
                 safety++
             }
 
-            // Refresh HUD readout ~6 times/sec
+            // Refresh HUD readout & check for caught Rust panics ~6 times/sec
             hudTick++
             if (hudTick >= 10) {
                 hudTick = 0
                 val stats = NativeBridge.nativeGetHudStats()
                 post { onHudUpdate(stats) }
+                checkRustPanic()
             }
 
-            // Debug-only FPS counter
-            if (BuildConfig.DEBUG) {
-                fpsFrames++
-                val fpsElapsed = now - fpsStartNs
-                if (fpsElapsed >= 500_000_000L) {
-                    val fps = ((fpsFrames * 1_000_000_000L) / fpsElapsed).toInt()
-                    fpsFrames = 0
-                    fpsStartNs = now
-                    post { onFpsUpdate(fps) }
+            // Extended performance overlay (off by default; zero extra overhead when disabled)
+            if (perfOverlayEnabled) {
+                perfFrames++
+                frameSumNs += frameWorkNs
+                if (frameWorkNs > frameWorstNs) frameWorstNs = frameWorkNs
+                val elapsedWindowNs = System.nanoTime() - perfStartNs
+                if (elapsedWindowNs >= 500_000_000L) {
+                    val fps = ((perfFrames * 1_000_000_000L) / elapsedWindowNs).toInt()
+                    val avgMs = (frameSumNs.toFloat() / perfFrames.coerceAtLeast(1)) / 1_000_000.0f
+                    val worstMs = frameWorstNs / 1_000_000.0f
+                    val rt = Runtime.getRuntime()
+                    val javaMb = ((rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)).toInt()
+                    val nativeMb = (Debug.getNativeHeapAllocatedSize() / (1024L * 1024L)).toInt()
+                    val drawCalls = NativeBridge.nativeGetDrawCalls()
+
+                    perfFrames = 0
+                    frameSumNs = 0L
+                    frameWorstNs = 0L
+                    perfStartNs = System.nanoTime()
+                    post { onPerfUpdate(fps, avgMs, worstMs, javaMb, nativeMb, drawCalls) }
                 }
+            } else {
+                // Keep window counters clean so enabling overlay starts fresh
+                perfFrames = 0
+                frameSumNs = 0L
+                frameWorstNs = 0L
+                perfStartNs = now
             }
 
             val elapsed = System.nanoTime() - now
@@ -129,6 +168,7 @@ class DoomGameView(
         post {
             onHudUpdate(if (status.startsWith("ERR:")) status else stats)
         }
+        checkRustPanic()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -140,6 +180,7 @@ class DoomGameView(
             } else {
                 NativeBridge.nativeResizeSurface(width, height)
             }
+            checkRustPanic()
         }
     }
 
@@ -148,5 +189,6 @@ class DoomGameView(
         stopLoop()
         NativeBridge.nativeDetachSurface()
         Log.i("DOOM-WGPU", "detachSurface complete")
+        checkRustPanic()
     }
 }

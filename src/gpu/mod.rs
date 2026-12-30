@@ -201,6 +201,7 @@ pub struct GpuRenderer {
     dyn_vertex_cap: usize,
     dyn_index_cap: usize,
     backend: wgpu::Backend,
+    last_draw_calls: u32,
 }
 
 impl GpuRenderer {
@@ -693,6 +694,7 @@ impl GpuRenderer {
             dyn_vertex_cap: 0,
             dyn_index_cap: 0,
             backend,
+            last_draw_calls: 0,
         })
     }
 
@@ -844,6 +846,10 @@ impl GpuRenderer {
 
     pub fn quality(&self) -> QualityPreset {
         self.quality
+    }
+
+    pub fn last_draw_calls(&self) -> u32 {
+        self.last_draw_calls
     }
 
     pub fn set_quality(&mut self, preset: QualityPreset) {
@@ -1135,11 +1141,14 @@ impl GpuRenderer {
                 timestamp_writes: None,
             });
 
+            let mut draw_calls: u32 = 0;
+
             // Skybox pass (fullscreen triangle at z = 1.0, depth write OFF)
             rpass.set_pipeline(&self.sky_pipeline);
             rpass.set_bind_group(0, &self.globals_bg, &[]);
             rpass.set_bind_group(1, ibl_bg, &[]);
             rpass.draw(0..3, 0..1);
+            draw_calls += 1;
 
             // Real 3D scene pass
             rpass.set_pipeline(&self.scene_pipeline);
@@ -1150,6 +1159,7 @@ impl GpuRenderer {
                 rpass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
                 rpass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                 rpass.draw_indexed(0..chunk.index_count, 0, 0..1);
+                draw_calls += 1;
             }
 
             if !self.dyn_indices.is_empty() {
@@ -1157,8 +1167,11 @@ impl GpuRenderer {
                     rpass.set_vertex_buffer(0, vb.slice(..));
                     rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                     rpass.draw_indexed(0..self.dyn_indices.len() as u32, 0, 0..1);
+                    draw_calls += 1;
                 }
             }
+
+            self.last_draw_calls = draw_calls;
         }
 
         // 2. Bloom (Medium/High) + Exposure + ACES Tone Mapping -> Swapchain
@@ -1213,6 +1226,7 @@ impl GpuRenderer {
                     p.set_pipeline(&self.bright_pipeline);
                     p.set_bind_group(0, &ht.bright_bg, &[]);
                     p.draw(0..3, 0..1);
+                    self.last_draw_calls += 1;
                 }
 
                 // Blur H: bloom_a -> bloom_b
@@ -1234,6 +1248,7 @@ impl GpuRenderer {
                     p.set_pipeline(&self.blur_h_pipeline);
                     p.set_bind_group(0, &ht.blur_h_bg, &[]);
                     p.draw(0..3, 0..1);
+                    self.last_draw_calls += 1;
                 }
 
                 // Blur V: bloom_b -> bloom_a
@@ -1255,6 +1270,7 @@ impl GpuRenderer {
                     p.set_pipeline(&self.blur_v_pipeline);
                     p.set_bind_group(0, &ht.blur_v_bg, &[]);
                     p.draw(0..3, 0..1);
+                    self.last_draw_calls += 1;
                 }
             }
 
@@ -1296,6 +1312,7 @@ impl GpuRenderer {
                 &[],
             );
             p.draw(0..3, 0..1);
+            self.last_draw_calls += 1;
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));

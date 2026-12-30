@@ -14,9 +14,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var audio: DoomAudio
     private lateinit var gameView: DoomGameView
     private lateinit var controlsView: TouchControlsView
+    private var showingRustPanicDialog = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Install uncaught Kotlin exception handler before initializing native code
+        CrashReporter.install(this)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyFullscreen()
@@ -31,8 +35,26 @@ class MainActivity : AppCompatActivity() {
             audio,
             onModeChanged = { mode -> controlsView.setGameMode(mode) },
             onHudUpdate = { stats -> controlsView.setHudText(stats) },
-            onFpsUpdate = { fps -> controlsView.setDebugFps(fps) }
+            onPerfUpdate = { fps, avgMs, worstMs, javaMb, nativeMb, drawCalls ->
+                controlsView.setPerfStats(fps, avgMs, worstMs, javaMb, nativeMb, drawCalls)
+            },
+            onRustPanic = { detail ->
+                if (!showingRustPanicDialog) {
+                    showingRustPanicDialog = true
+                    CrashReporter.saveCrashReport(
+                        context = this,
+                        source = "Rust Panic (caught at JNI boundary)",
+                        threadName = "DoomWgpuRenderThread",
+                        detail = detail
+                    )
+                    val report = CrashReporter.readPendingCrash(this) ?: detail
+                    CrashReporter.showReportDialog(this, report, title = "Rust Engine Panic Caught")
+                }
+            }
         )
+        controlsView.onPerfToggled = { enabled ->
+            gameView.setPerfOverlayEnabled(enabled)
+        }
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(android.graphics.Color.BLACK)
@@ -44,6 +66,12 @@ class MainActivity : AppCompatActivity() {
             addView(controlsView)
         }
         setContentView(root)
+
+        // If the previous session crashed, offer Copy/Share without auto-uploading
+        val pendingCrash = CrashReporter.readPendingCrash(this)
+        if (pendingCrash != null) {
+            CrashReporter.showReportDialog(this, pendingCrash)
+        }
     }
 
     override fun onResume() {

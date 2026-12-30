@@ -23,7 +23,7 @@ class TouchControlsView(
 ) : View(context) {
 
     private enum class BtnId {
-        FIRE, JUMP, DASH, SPRINT, W1, W2, W3, W4, MAP, PAUSE, START_RESTART, RESUME, SFX, QUALITY
+        FIRE, JUMP, DASH, SPRINT, W1, W2, W3, W4, MAP, PAUSE, START_RESTART, RESUME, SFX, QUALITY, PERF, TEST_CRASH
     }
 
     private data class TouchBtn(
@@ -48,15 +48,24 @@ class TouchControlsView(
         TouchBtn(BtnId.PAUSE, "II"),
         TouchBtn(BtnId.SFX, "SFX"),
         TouchBtn(BtnId.QUALITY, "Q:MED"),
+        TouchBtn(BtnId.PERF, "PERF"),
         TouchBtn(BtnId.START_RESTART, "START"),
         TouchBtn(BtnId.RESUME, "PLAY")
-    )
+    ).apply {
+        if (BuildConfig.DEBUG) {
+            add(TouchBtn(BtnId.TEST_CRASH, "CRASH"))
+        }
+    }
+
+    var onPerfToggled: ((Boolean) -> Unit)? = null
 
     private var mode: Int = NativeBridge.MODE_TITLE
     private var selectedWeapon: Int = 1
     private var sprintToggled: Boolean = false
     private var qualityLevel: Int = 1 // 0=LOW, 1=MED, 2=HIGH
-    private var debugFps: Int = 0
+    private var perfEnabled: Boolean = false
+    private var perfLine1: String = "-- FPS  AVG --  MAX --"
+    private var perfLine2: String = "MEM -- MB  DRAWS --"
     private var hudText: String = "DOOM 3D (HDR)"
 
     fun setHudText(text: String) {
@@ -66,9 +75,20 @@ class TouchControlsView(
         }
     }
 
-    fun setDebugFps(fps: Int) {
-        if (BuildConfig.DEBUG && debugFps != fps) {
-            debugFps = fps
+    fun setPerfStats(
+        fps: Int,
+        avgMs: Float,
+        worstMs: Float,
+        javaMb: Int,
+        nativeMb: Int,
+        drawCalls: Int
+    ) {
+        if (!perfEnabled) return
+        val next1 = String.format(java.util.Locale.US, "%d FPS  AVG %.1fms  MAX %.1fms", fps, avgMs, worstMs)
+        val next2 = "MEM ${javaMb}+${nativeMb} MB  DRAWS $drawCalls"
+        if (perfLine1 != next1 || perfLine2 != next2) {
+            perfLine1 = next1
+            perfLine2 = next2
             invalidate()
         }
     }
@@ -189,6 +209,10 @@ class TouchControlsView(
         val utilW = 54f * density
         btn(BtnId.SFX).rect.set(m, topY + 42f * density, m + utilW, topY + 42f * density + utilH)
         btn(BtnId.QUALITY).rect.set(m + utilW + gap, topY + 42f * density, m + utilW * 2 + gap, topY + 42f * density + utilH)
+        btn(BtnId.PERF).rect.set(m + (utilW + gap) * 2, topY + 42f * density, m + utilW * 3 + gap * 2, topY + 42f * density + utilH)
+        if (BuildConfig.DEBUG) {
+            btn(BtnId.TEST_CRASH).rect.set(m + (utilW + gap) * 3, topY + 42f * density, m + utilW * 4 + gap * 3, topY + 42f * density + utilH)
+        }
         btn(BtnId.MAP).rect.set(wf - m - utilW * 2 - gap - 68f * density, topY, wf - m - utilW - gap - 68f * density, topY + utilH)
         btn(BtnId.PAUSE).rect.set(wf - m - utilW - 68f * density, topY, wf - m - 68f * density, topY + utilH)
 
@@ -218,10 +242,10 @@ class TouchControlsView(
     }
 
     private fun isVisible(id: BtnId): Boolean = when (mode) {
-        NativeBridge.MODE_TITLE -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY
-        NativeBridge.MODE_GAME_OVER -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY
-        NativeBridge.MODE_PAUSED -> id == BtnId.RESUME || id == BtnId.START_RESTART || id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY
-        NativeBridge.MODE_WORLD_MAP -> id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.START_RESTART
+        NativeBridge.MODE_TITLE -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
+        NativeBridge.MODE_GAME_OVER -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
+        NativeBridge.MODE_PAUSED -> id == BtnId.RESUME || id == BtnId.START_RESTART || id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
+        NativeBridge.MODE_WORLD_MAP -> id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH) || id == BtnId.START_RESTART
         else -> id != BtnId.RESUME
     }
 
@@ -384,6 +408,16 @@ class TouchControlsView(
                 NativeBridge.nativeSetQuality(qualityLevel)
                 hudText = NativeBridge.nativeGetHudStats()
             }
+            BtnId.PERF -> {
+                perfEnabled = !perfEnabled
+                btn(BtnId.PERF).activeHighlight = perfEnabled
+                onPerfToggled?.invoke(perfEnabled)
+            }
+            BtnId.TEST_CRASH -> {
+                if (BuildConfig.DEBUG) {
+                    throw RuntimeException("Test crash triggered from debug CRASH button")
+                }
+            }
             BtnId.FIRE, BtnId.JUMP -> Unit // continuous via key mask
         }
     }
@@ -426,21 +460,31 @@ class TouchControlsView(
         canvas.drawText(hudText, hudRect.left + 10f * density, hy, textPaint)
         textPaint.textAlign = prevAlign
 
-        // Debug-only FPS counter (top-right, rendered AFTER ACES tone mapping)
-        if (BuildConfig.DEBUG && debugFps > 0) {
-            val fpsStr = "$debugFps FPS"
-            textPaint.textSize = 11f * density
-            val fw = textPaint.measureText(fpsStr) + 16f * density
-            val fpsRect = RectF(width - fw - 14f * density, 10f * density, width - 14f * density, 38f * density)
-            fillPaint.color = Color.argb(165, 16, 10, 12)
-            canvas.drawRoundRect(fpsRect, 5f * density, 5f * density, fillPaint)
+        // Toggleable performance overlay extending the existing FPS pill (off by default)
+        if (perfEnabled) {
+            textPaint.textSize = 10.5f * density
+            val w1 = textPaint.measureText(perfLine1)
+            val w2 = textPaint.measureText(perfLine2)
+            val pw = maxOf(w1, w2) + 16f * density
+            val ph = 36f * density
+            val topEdge = 48f * density
+            val perfRect = RectF(width - pw - 14f * density, topEdge, width - 14f * density, topEdge + ph)
+            fillPaint.color = Color.argb(170, 14, 10, 14)
+            canvas.drawRoundRect(perfRect, 5f * density, 5f * density, fillPaint)
             strokePaint.color = Color.argb(210, 120, 232, 148)
-            canvas.drawRoundRect(fpsRect, 5f * density, 5f * density, strokePaint)
+            canvas.drawRoundRect(perfRect, 5f * density, 5f * density, strokePaint)
             val prevColor = textPaint.color
+            val prevAlignPerf = textPaint.textAlign
             textPaint.color = Color.rgb(138, 255, 168)
-            val fy = fpsRect.centerY() - (textPaint.descent() + textPaint.ascent()) * 0.5f
-            canvas.drawText(fpsStr, fpsRect.centerX(), fy, textPaint)
+            textPaint.textAlign = Paint.Align.RIGHT
+            val rx = perfRect.right - 8f * density
+            val line1Y = perfRect.top + 14.5f * density
+            val line2Y = perfRect.top + 28.5f * density
+            canvas.drawText(perfLine1, rx, line1Y, textPaint)
+            textPaint.color = Color.rgb(186, 224, 255)
+            canvas.drawText(perfLine2, rx, line2Y, textPaint)
             textPaint.color = prevColor
+            textPaint.textAlign = prevAlignPerf
         }
 
         // Mode banners while GPU UI pass is not built yet

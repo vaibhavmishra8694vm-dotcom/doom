@@ -1,10 +1,11 @@
 //! JNI bridge for Android (`com.example.doom.NativeBridge`), gated behind the `android` feature.
-//! Drives the Phase 1 `wgpu` 3D renderer directly onto Android's `ANativeWindow` surface
-//! (Vulkan primary, GLES3 fallback).
+//! Drives the `wgpu` 3D renderer directly onto Android's `ANativeWindow` surface
+//! (Vulkan primary, GLES3 fallback) with panic-safe JNI guards and logcat reporting.
 
 use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe, PanicHookInfo};
 use std::ptr::NonNull;
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jfloat, jint, jlong};
@@ -61,6 +62,8 @@ impl Drop for AndroidState {
     }
 }
 
+static PANIC_HOOK_ONCE: Once = Once::new();
+static LAST_RUST_PANIC: Mutex<Option<String>> = Mutex::new(None);
 static ANDROID_STATE: Mutex<Option<AndroidState>> = Mutex::new(None);
 static ANDROID_INPUT: Mutex<InputState> = Mutex::new(InputState {
     forward: false,
@@ -83,6 +86,107 @@ static ANDROID_INPUT: Mutex<InputState> = Mutex::new(InputState {
     mouse_dy: 0.0,
 });
 
+#[cfg(target_os = "android")]
+extern "C" {
+    fn __android_log_write(
+        prio: i32,
+        tag: *const std::ffi::c_char,
+        text: *const std::ffi::c_char,
+    ) -> i32;
+}
+
+/// Log a message to Android logcat (`ANDROID_LOG_ERROR = 6`) without panicking.
+fn log_error(message: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::CString;
+        const ANDROID_LOG_ERROR: i32 = 6;
+        let tag = b"DOOM-RUST\0";
+        let sanitized = message.replace('\0', " ");
+        if let Ok(cmsg) = CString::new(sanitized) {
+            unsafe {
+                __android_log_write(
+                    ANDROID_LOG_ERROR,
+                    tag.as_ptr().cast(),
+                    cmsg.as_ptr(),
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        eprintln!("[DOOM-RUST] {message}");
+    }
+}
+
+fn format_panic_info(info: &PanicHookInfo<'_>) -> String {
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    };
+    let location = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "unknown location".to_string());
+    format!("Rust panic at {location}: {payload}")
+}
+
+fn record_rust_panic(msg: String) {
+    log_error(&msg);
+    let mut slot = LAST_RUST_PANIC.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(msg);
+}
+
+fn install_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            record_rust_panic(format_panic_info(info));
+        }));
+    });
+}
+
+fn take_last_panic_string() -> String {
+    let mut slot = LAST_RUST_PANIC.lock().unwrap_or_else(|e| e.into_inner());
+    slot.take().unwrap_or_default()
+}
+
+/// Prevent any Rust panic from unwinding across the JNI boundary.
+fn jni_guard<T, F>(fn_name: &str, default: T, f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    install_panic_hook();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(val) => val,
+        Err(payload) => {
+            let detail = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic".to_string()
+            };
+            let existing = LAST_RUST_PANIC
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            if !existing {
+                record_rust_panic(format!("Rust panic caught in {fn_name}: {detail}"));
+            } else {
+                log_error(&format!("Caught unwinding panic at JNI boundary in {fn_name}"));
+            }
+            default
+        }
+    }
+}
+
+fn make_jstring<'a>(env: JNIEnv<'a>, text: &str) -> JString<'a> {
+    env.new_string(text).unwrap_or_default()
+}
+
 fn lock_state() -> std::sync::MutexGuard<'static, Option<AndroidState>> {
     ANDROID_STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -97,16 +201,18 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeInit(
     _class: JClass<'_>,
     seed: jlong,
 ) {
-    let mut input = lock_input();
-    *input = InputState::default();
-    drop(input);
+    jni_guard("nativeInit", (), || {
+        let mut input = lock_input();
+        *input = InputState::default();
+        drop(input);
 
-    let mut state = lock_state();
-    *state = Some(AndroidState {
-        game: Game::new((seed as u64) ^ 0xD00D_2026),
-        gpu: None,
-        window: None,
-        last_error: String::new(),
+        let mut state = lock_state();
+        *state = Some(AndroidState {
+            game: Game::new((seed as u64) ^ 0xD00D_2026),
+            gpu: None,
+            window: None,
+            last_error: String::new(),
+        });
     });
 }
 
@@ -118,9 +224,10 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeAttachSurface<'a
     width: jint,
     height: jint,
 ) -> JString<'a> {
-    let status = attach_surface_impl(&env, &surface, width.max(1) as u32, height.max(1) as u32);
-    env.new_string(status)
-        .unwrap_or_else(|_| env.new_string("ERR").expect("new_string"))
+    let status = jni_guard("nativeAttachSurface", "ERR:Rust panic in nativeAttachSurface".to_string(), || {
+        attach_surface_impl(&env, &surface, width.max(1) as u32, height.max(1) as u32)
+    });
+    make_jstring(env, &status)
 }
 
 #[cfg(target_os = "android")]
@@ -191,12 +298,14 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeResizeSurface(
     width: jint,
     height: jint,
 ) {
-    let mut state_opt = lock_state();
-    if let Some(state) = state_opt.as_mut() {
-        if let Some(gpu) = &mut state.gpu {
-            gpu.resize(width.max(1) as u32, height.max(1) as u32);
+    jni_guard("nativeResizeSurface", (), || {
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            if let Some(gpu) = &mut state.gpu {
+                gpu.resize(width.max(1) as u32, height.max(1) as u32);
+            }
         }
-    }
+    });
 }
 
 #[no_mangle]
@@ -204,13 +313,15 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeDetachSurface(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) {
-    let mut state_opt = lock_state();
-    if let Some(state) = state_opt.as_mut() {
-        if let Some(gpu) = &mut state.gpu {
-            gpu.detach_surface();
+    jni_guard("nativeDetachSurface", (), || {
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            if let Some(gpu) = &mut state.gpu {
+                gpu.detach_surface();
+            }
+            state.window = None;
         }
-        state.window = None;
-    }
+    });
 }
 
 #[no_mangle]
@@ -218,7 +329,7 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeWidth(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jint {
-    FB_W as jint
+    jni_guard("nativeWidth", FB_W as jint, || FB_W as jint)
 }
 
 #[no_mangle]
@@ -226,7 +337,7 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeHeight(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jint {
-    FB_H as jint
+    jni_guard("nativeHeight", FB_H as jint, || FB_H as jint)
 }
 
 #[no_mangle]
@@ -235,16 +346,18 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeSetKeys(
     _class: JClass<'_>,
     mask: jint,
 ) {
-    let mut i = lock_input();
-    i.forward = (mask & (1 << 0)) != 0;
-    i.backward = (mask & (1 << 1)) != 0;
-    i.strafe_left = (mask & (1 << 2)) != 0;
-    i.strafe_right = (mask & (1 << 3)) != 0;
-    i.turn_left = (mask & (1 << 4)) != 0;
-    i.turn_right = (mask & (1 << 5)) != 0;
-    i.fire = (mask & (1 << 6)) != 0;
-    i.sprint = (mask & (1 << 7)) != 0;
-    i.jump = (mask & (1 << 8)) != 0;
+    jni_guard("nativeSetKeys", (), || {
+        let mut i = lock_input();
+        i.forward = (mask & (1 << 0)) != 0;
+        i.backward = (mask & (1 << 1)) != 0;
+        i.strafe_left = (mask & (1 << 2)) != 0;
+        i.strafe_right = (mask & (1 << 3)) != 0;
+        i.turn_left = (mask & (1 << 4)) != 0;
+        i.turn_right = (mask & (1 << 5)) != 0;
+        i.fire = (mask & (1 << 6)) != 0;
+        i.sprint = (mask & (1 << 7)) != 0;
+        i.jump = (mask & (1 << 8)) != 0;
+    });
 }
 
 #[no_mangle]
@@ -253,20 +366,22 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeTriggerAction(
     _class: JClass<'_>,
     action: jint,
 ) {
-    let mut i = lock_input();
-    match action {
-        1 => i.confirm_pressed = true,
-        2 => i.dash_pressed = true,
-        3 => i.interact_pressed = true,
-        4 => i.pause_pressed = true,
-        5 => i.map_pressed = true,
-        6 => i.restart_pressed = true,
-        7 => i.weapon_slot = 1,
-        8 => i.weapon_slot = 2,
-        9 => i.weapon_slot = 3,
-        10 => i.weapon_slot = 4,
-        _ => {}
-    }
+    jni_guard("nativeTriggerAction", (), || {
+        let mut i = lock_input();
+        match action {
+            1 => i.confirm_pressed = true,
+            2 => i.dash_pressed = true,
+            3 => i.interact_pressed = true,
+            4 => i.pause_pressed = true,
+            5 => i.map_pressed = true,
+            6 => i.restart_pressed = true,
+            7 => i.weapon_slot = 1,
+            8 => i.weapon_slot = 2,
+            9 => i.weapon_slot = 3,
+            10 => i.weapon_slot = 4,
+            _ => {}
+        }
+    });
 }
 
 #[no_mangle]
@@ -276,9 +391,11 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeAddLook(
     dx: jfloat,
     dy: jfloat,
 ) {
-    let mut i = lock_input();
-    i.mouse_dx += dx;
-    i.mouse_dy += dy;
+    jni_guard("nativeAddLook", (), || {
+        let mut i = lock_input();
+        i.mouse_dx += dx;
+        i.mouse_dy += dy;
+    });
 }
 
 #[no_mangle]
@@ -286,24 +403,26 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativePauseIfPlaying(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) {
-    let mut input = lock_input();
-    input.forward = false;
-    input.backward = false;
-    input.strafe_left = false;
-    input.strafe_right = false;
-    input.turn_left = false;
-    input.turn_right = false;
-    input.fire = false;
-    input.jump = false;
-    input.clear_edges();
-    drop(input);
+    jni_guard("nativePauseIfPlaying", (), || {
+        let mut input = lock_input();
+        input.forward = false;
+        input.backward = false;
+        input.strafe_left = false;
+        input.strafe_right = false;
+        input.turn_left = false;
+        input.turn_right = false;
+        input.fire = false;
+        input.jump = false;
+        input.clear_edges();
+        drop(input);
 
-    let mut state_opt = lock_state();
-    if let Some(state) = state_opt.as_mut() {
-        if state.game.screen_mode == ScreenMode::Playing {
-            state.game.screen_mode = ScreenMode::Paused;
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            if state.game.screen_mode == ScreenMode::Playing {
+                state.game.screen_mode = ScreenMode::Paused;
+            }
         }
-    }
+    });
 }
 
 #[no_mangle]
@@ -311,17 +430,19 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeRestart(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) {
-    let mut input = lock_input();
-    input.clear_edges();
-    drop(input);
+    jni_guard("nativeRestart", (), || {
+        let mut input = lock_input();
+        input.clear_edges();
+        drop(input);
 
-    let mut state_opt = lock_state();
-    if let Some(state) = state_opt.as_mut() {
-        state.game.start_new_run();
-        if let Some(gpu) = &mut state.gpu {
-            gpu.clear_chunk_cache();
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            state.game.start_new_run();
+            if let Some(gpu) = &mut state.gpu {
+                gpu.clear_chunk_cache();
+            }
         }
-    }
+    });
 }
 
 #[no_mangle]
@@ -330,31 +451,33 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeStepAndRenderGpu
     _class: JClass<'_>,
     dt: jfloat,
 ) -> jint {
-    let input_snapshot = {
-        let mut i = lock_input();
-        let snap = *i;
-        i.clear_edges();
-        snap
-    };
+    jni_guard("nativeStepAndRenderGpu", ScreenMode::Paused as jint, || {
+        let input_snapshot = {
+            let mut i = lock_input();
+            let snap = *i;
+            i.clear_edges();
+            snap
+        };
 
-    let mut state_opt = lock_state();
-    let Some(state) = state_opt.as_mut() else {
-        return ScreenMode::Title as jint;
-    };
+        let mut state_opt = lock_state();
+        let Some(state) = state_opt.as_mut() else {
+            return ScreenMode::Title as jint;
+        };
 
-    let prev_mode = state.game.screen_mode;
-    state.game.update(dt, &input_snapshot);
-    if (prev_mode == ScreenMode::Title || prev_mode == ScreenMode::GameOver)
-        && state.game.screen_mode == ScreenMode::Playing
-    {
-        if let Some(gpu) = &mut state.gpu {
-            gpu.clear_chunk_cache();
+        let prev_mode = state.game.screen_mode;
+        state.game.update(dt, &input_snapshot);
+        if (prev_mode == ScreenMode::Title || prev_mode == ScreenMode::GameOver)
+            && state.game.screen_mode == ScreenMode::Playing
+        {
+            if let Some(gpu) = &mut state.gpu {
+                gpu.clear_chunk_cache();
+            }
         }
-    }
-    if let Some(gpu) = &mut state.gpu {
-        gpu.render_frame(&state.game);
-    }
-    state.game.screen_mode as jint
+        if let Some(gpu) = &mut state.gpu {
+            gpu.render_frame(&state.game);
+        }
+        state.game.screen_mode as jint
+    })
 }
 
 #[no_mangle]
@@ -362,12 +485,14 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativePopSound(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jint {
-    let mut state_opt = lock_state();
-    if let Some(state) = state_opt.as_mut() {
-        state.game.audio.pop() as jint
-    } else {
-        0
-    }
+    jni_guard("nativePopSound", 0, || {
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            state.game.audio.pop() as jint
+        } else {
+            0
+        }
+    })
 }
 
 #[no_mangle]
@@ -375,12 +500,14 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetMode(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jint {
-    let state_opt = lock_state();
-    if let Some(state) = state_opt.as_ref() {
-        state.game.screen_mode as jint
-    } else {
-        0
-    }
+    jni_guard("nativeGetMode", ScreenMode::Title as jint, || {
+        let state_opt = lock_state();
+        if let Some(state) = state_opt.as_ref() {
+            state.game.screen_mode as jint
+        } else {
+            0
+        }
+    })
 }
 
 #[no_mangle]
@@ -389,12 +516,14 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeSetQuality(
     _class: JClass<'_>,
     level: jint,
 ) {
-    let mut state_opt = lock_state();
-    if let Some(state) = state_opt.as_mut() {
-        if let Some(gpu) = &mut state.gpu {
-            gpu.set_quality(crate::gpu::QualityPreset::from_u8(level.clamp(0, 2) as u8));
+    jni_guard("nativeSetQuality", (), || {
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            if let Some(gpu) = &mut state.gpu {
+                gpu.set_quality(crate::gpu::QualityPreset::from_u8(level.clamp(0, 2) as u8));
+            }
         }
-    }
+    });
 }
 
 #[no_mangle]
@@ -402,16 +531,42 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetQuality(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jint {
-    let state_opt = lock_state();
-    if let Some(state) = state_opt.as_ref() {
-        state
-            .gpu
+    jni_guard("nativeGetQuality", 1, || {
+        let state_opt = lock_state();
+        if let Some(state) = state_opt.as_ref() {
+            state
+                .gpu
+                .as_ref()
+                .map(|g| g.quality() as jint)
+                .unwrap_or(1)
+        } else {
+            1
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetDrawCalls(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jint {
+    jni_guard("nativeGetDrawCalls", 0, || {
+        let state_opt = lock_state();
+        state_opt
             .as_ref()
-            .map(|g| g.quality() as jint)
-            .unwrap_or(1)
-    } else {
-        1
-    }
+            .and_then(|s| s.gpu.as_ref())
+            .map(|g| g.last_draw_calls() as jint)
+            .unwrap_or(0)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeTakeLastPanic<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+) -> JString<'a> {
+    let text = jni_guard("nativeTakeLastPanic", String::new(), take_last_panic_string);
+    make_jstring(env, &text)
 }
 
 #[no_mangle]
@@ -419,30 +574,50 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetHudStats<'a>(
     env: JNIEnv<'a>,
     _class: JClass<'a>,
 ) -> JString<'a> {
-    let state_opt = lock_state();
-    let text = if let Some(state) = state_opt.as_ref() {
-        let p = &state.game.player;
-        let biome = state.game.world.biome_at(p.x, p.y).name();
-        let (backend, hdr, q) = state
-            .gpu
-            .as_ref()
-            .map(|g| (g.backend_name(), g.hdr_status_name(), g.quality().short_name()))
-            .unwrap_or(("NO-GPU", "OFF", "MED"));
-        format!(
-            "{} HDR:{} Q:{} | {} | HP:{} AR:{} AM:{} | K:{} PRT:{}",
-            backend,
-            hdr,
-            q,
-            biome,
-            p.hp.ceil() as i32,
-            p.armor.ceil() as i32,
-            p.ammo[p.weapon.index()],
-            p.kills,
-            p.portals_sealed
-        )
-    } else {
-        "INIT...".to_string()
-    };
-    env.new_string(text)
-        .unwrap_or_else(|_| env.new_string("").expect("new_string"))
+    let text = jni_guard("nativeGetHudStats", "ERR:HUD".to_string(), || {
+        let state_opt = lock_state();
+        if let Some(state) = state_opt.as_ref() {
+            let p = &state.game.player;
+            let biome = state.game.world.biome_at(p.x, p.y).name();
+            let (backend, hdr, q) = state
+                .gpu
+                .as_ref()
+                .map(|g| (g.backend_name(), g.hdr_status_name(), g.quality().short_name()))
+                .unwrap_or(("NO-GPU", "OFF", "MED"));
+            format!(
+                "{} HDR:{} Q:{} | {} | HP:{} AR:{} AM:{} | K:{} PRT:{}",
+                backend,
+                hdr,
+                q,
+                biome,
+                p.hp.ceil() as i32,
+                p.armor.ceil() as i32,
+                p.ammo[p.weapon.index()],
+                p.kills,
+                p.portals_sealed
+            )
+        } else {
+            "INIT...".to_string()
+        }
+    });
+    make_jstring(env, &text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jni_guard_catches_panic_and_records_location_message() {
+        let _ = take_last_panic_string();
+        let res = jni_guard("testFn", -42, || -> i32 {
+            panic!("intentional test panic");
+        });
+        assert_eq!(res, -42);
+        let captured = take_last_panic_string();
+        assert!(captured.contains("intentional test panic"), "got: {captured}");
+        assert!(captured.contains("android.rs"), "expected file location, got: {captured}");
+        // Cleared after taking
+        assert!(take_last_panic_string().is_empty());
+    }
 }

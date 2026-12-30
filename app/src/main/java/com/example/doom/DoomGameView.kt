@@ -1,36 +1,20 @@
 package com.example.doom
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Rect
+import android.util.Log
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import kotlin.math.min
 
 /**
- * Renders the 480x270 Rust framebuffer onto a SurfaceView with exact aspect ratio
- * preservation and crisp nearest-neighbour scaling.
+ * Hosts the Android Surface handed directly to Rust `wgpu` (`ANativeWindow`)
+ * for hardware-accelerated 3D rendering (Vulkan primary, GLES3 fallback).
  */
 class DoomGameView(
     context: Context,
     private val audio: DoomAudio,
-    private val onModeChanged: (Int) -> Unit
+    private val onModeChanged: (Int) -> Unit,
+    private val onHudUpdate: (String) -> Unit
 ) : SurfaceView(context), SurfaceHolder.Callback {
-
-    private val fbWidth: Int = NativeBridge.nativeWidth()
-    private val fbHeight: Int = NativeBridge.nativeHeight()
-    private val pixels: IntArray = IntArray(fbWidth * fbHeight)
-    private val bitmap: Bitmap = Bitmap.createBitmap(fbWidth, fbHeight, Bitmap.Config.ARGB_8888)
-    private val srcRect = Rect(0, 0, fbWidth, fbHeight)
-    private val dstRect = Rect()
-    private val blitPaint = Paint().apply {
-        isFilterBitmap = false
-        isDither = false
-        isAntiAlias = false
-    }
 
     @Volatile
     private var running = false
@@ -39,6 +23,7 @@ class DoomGameView(
     @Volatile
     private var lastMode = -1
     private var renderThread: Thread? = null
+    private var hudTick = 0
 
     init {
         holder.addCallback(this)
@@ -49,7 +34,7 @@ class DoomGameView(
     fun startLoop() {
         if (running) return
         running = true
-        renderThread = Thread({ runLoop() }, "DoomRenderThread").apply { start() }
+        renderThread = Thread({ runLoop() }, "DoomWgpuRenderThread").apply { start() }
     }
 
     fun stopLoop() {
@@ -58,7 +43,7 @@ class DoomGameView(
         renderThread = null
         if (t != null) {
             try {
-                t.join(500)
+                t.join(800)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
@@ -67,7 +52,7 @@ class DoomGameView(
 
     private fun runLoop() {
         var lastNs = System.nanoTime()
-        val targetFrameNs = 16_666_667L // ~60 FPS
+        val targetFrameNs = 16_666_667L // ~60 FPS target
 
         while (running) {
             val now = System.nanoTime()
@@ -83,7 +68,7 @@ class DoomGameView(
                 continue
             }
 
-            val mode = NativeBridge.nativeStepAndRender(dt, pixels)
+            val mode = NativeBridge.nativeStepAndRenderGpu(dt)
             if (mode != lastMode) {
                 lastMode = mode
                 post { onModeChanged(mode) }
@@ -98,24 +83,12 @@ class DoomGameView(
                 safety++
             }
 
-            bitmap.setPixels(pixels, 0, fbWidth, 0, 0, fbWidth, fbHeight)
-
-            var canvas: Canvas? = null
-            try {
-                canvas = holder.lockCanvas()
-                if (canvas != null) {
-                    computeFitRect(canvas.width, canvas.height)
-                    canvas.drawColor(Color.BLACK)
-                    canvas.drawBitmap(bitmap, srcRect, dstRect, blitPaint)
-                }
-            } finally {
-                if (canvas != null) {
-                    try {
-                        holder.unlockCanvasAndPost(canvas)
-                    } catch (_: IllegalStateException) {
-                        // Surface torn down concurrently during pause/exit
-                    }
-                }
+            // Refresh compact Phase 1 HUD readout ~6 times/sec
+            hudTick++
+            if (hudTick >= 10) {
+                hudTick = 0
+                val stats = NativeBridge.nativeGetHudStats()
+                post { onHudUpdate(stats) }
             }
 
             val elapsed = System.nanoTime() - now
@@ -130,24 +103,35 @@ class DoomGameView(
         }
     }
 
-    private fun computeFitRect(viewW: Int, viewH: Int) {
-        val scale = min(viewW.toFloat() / fbWidth, viewH.toFloat() / fbHeight)
-        val drawW = (fbWidth * scale).toInt()
-        val drawH = (fbHeight * scale).toInt()
-        val left = (viewW - drawW) / 2
-        val top = (viewH - drawH) / 2
-        dstRect.set(left, top, left + drawW, top + drawH)
-    }
-
     override fun surfaceCreated(holder: SurfaceHolder) {
-        surfaceReady = true
+        val frame = holder.surfaceFrame
+        val w = frame.width().coerceAtLeast(1)
+        val h = frame.height().coerceAtLeast(1)
+        val status = NativeBridge.nativeAttachSurface(holder.surface, w, h)
+        Log.i("DOOM-WGPU", "attachSurface($w x $h) -> $status")
+        surfaceReady = !status.startsWith("ERR:")
+        val stats = NativeBridge.nativeGetHudStats()
+        post {
+            onHudUpdate(if (status.startsWith("ERR:")) status else stats)
+        }
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        surfaceReady = width > 0 && height > 0
+        if (width > 0 && height > 0) {
+            if (!surfaceReady) {
+                val status = NativeBridge.nativeAttachSurface(holder.surface, width, height)
+                Log.i("DOOM-WGPU", "surfaceChanged attach($width x $height) -> $status")
+                surfaceReady = !status.startsWith("ERR:")
+            } else {
+                NativeBridge.nativeResizeSurface(width, height)
+            }
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         surfaceReady = false
+        stopLoop()
+        NativeBridge.nativeDetachSurface()
+        Log.i("DOOM-WGPU", "detachSurface complete")
     }
 }

@@ -10,19 +10,9 @@ use crate::math::{add_color, apply_light_and_fog, blend, clamp, hash2d, rgb, sha
 use crate::textures::{FloorTex, SpriteTex, TextureAtlas, WallTex, SPR_SIZE, TEX_SIZE};
 use crate::world::{Biome, PoiKind, TileKind, World, CHUNK_SIZE};
 
-pub const FB_W: usize = 480;
-pub const FB_H: usize = 270;
+pub use crate::types::{ScreenMode, FB_H, FB_W};
 const MAX_VIEW_DIST: f32 = 24.0;
 const FOV_PLANE: f32 = 0.72; // ~71.5 deg horizontal FOV
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScreenMode {
-    Title,
-    Playing,
-    WorldMap,
-    Paused,
-    GameOver,
-}
 
 pub struct RenderState<'a> {
     pub world: &'a World,

@@ -2,7 +2,7 @@
 name = "doom"
 version = "0.1.0"
 edition = "2021"
-description = "Procedural 3D open-world FPS game built in pure Rust (Native Desktop & WebAssembly)"
+description = "Procedural 3D open-world FPS game built in pure Rust (wgpu 3D for Android/Desktop + legacy CPU/WASM)"
 license = "MIT"
 
 [lib]
@@ -12,17 +12,31 @@ crate-type = ["rlib", "cdylib"]
 [[bin]]
 name = "doom"
 path = "src/main.rs"
-required-features = ["desktop"]
+required-features = ["desktop", "cpu-renderer"]
+
+[[bin]]
+name = "doom-3d"
+path = "src/main_gpu.rs"
+required-features = ["gpu-desktop"]
 
 [features]
-default = ["desktop"]
-desktop = ["dep:minifb"]
-wasm = []
-android = ["dep:jni"]
+default = ["desktop", "cpu-renderer"]
+cpu-renderer = []
+desktop = ["dep:minifb", "cpu-renderer"]
+wasm = ["cpu-renderer"]
+gpu-renderer = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+gpu-desktop = ["gpu-renderer", "dep:winit"]
+android = ["dep:jni", "dep:ndk-sys", "dep:raw-window-handle", "gpu-renderer"]
 
 [dependencies]
 minifb = { version = "0.27", optional = true }
 jni = { version = "0.21", optional = true }
+ndk-sys = { version = "0.6", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+wgpu = { version = "24.0", optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1.21", features = ["derive"], optional = true }
+winit = { version = "0.30", optional = true }
 
 [profile.release]
 opt-level = 3

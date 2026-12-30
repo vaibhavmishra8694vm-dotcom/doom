@@ -54,6 +54,14 @@ class TouchControlsView(
     private var mode: Int = NativeBridge.MODE_TITLE
     private var selectedWeapon: Int = 1
     private var sprintToggled: Boolean = false
+    private var hudText: String = "DOOM 3D (wgpu Phase 1)"
+
+    fun setHudText(text: String) {
+        if (hudText != text) {
+            hudText = text
+            invalidate()
+        }
+    }
 
     // Joystick state
     private var joyPointerId: Int = MotionEvent.INVALID_POINTER_ID
@@ -383,8 +391,53 @@ class TouchControlsView(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
-        // Draw virtual joystick only during active gameplay
+        // Compact Phase 1 status pill (shows active wgpu backend: Vulkan or GLES)
+        textPaint.textSize = 11f * density
+        fillPaint.color = Color.argb(145, 16, 10, 12)
+        val pillW = (textPaint.measureText(hudText).coerceAtLeast(180f * density)) + 20f * density
+        val hudRect = RectF(14f * density, 10f * density, 14f * density + pillW.coerceAtMost(width * 0.65f), 38f * density)
+        canvas.drawRoundRect(hudRect, 5f * density, 5f * density, fillPaint)
+        strokePaint.color = Color.argb(175, 220, 108, 48)
+        canvas.drawRoundRect(hudRect, 5f * density, 5f * density, strokePaint)
+        val prevAlign = textPaint.textAlign
+        textPaint.textAlign = Paint.Align.LEFT
+        val hy = hudRect.centerY() - (textPaint.descent() + textPaint.ascent()) * 0.5f
+        canvas.drawText(hudText, hudRect.left + 10f * density, hy, textPaint)
+        textPaint.textAlign = prevAlign
+
+        // Mode banners while Phase 1 GPU UI pass is not built yet
+        when (mode) {
+            NativeBridge.MODE_TITLE -> {
+                textPaint.textSize = 44f * density
+                canvas.drawText("DOOM 3D", width * 0.5f, height * 0.38f, textPaint)
+                textPaint.textSize = 14f * density
+                canvas.drawText("PHASE 1: wgpu 3D WORLD GEOMETRY", width * 0.5f, height * 0.46f, textPaint)
+            }
+            NativeBridge.MODE_PAUSED -> {
+                textPaint.textSize = 32f * density
+                canvas.drawText("PAUSED", width * 0.5f, height * 0.44f, textPaint)
+            }
+            NativeBridge.MODE_GAME_OVER -> {
+                textPaint.textSize = 36f * density
+                canvas.drawText("YOU DIED", width * 0.5f, height * 0.44f, textPaint)
+            }
+            NativeBridge.MODE_WORLD_MAP -> {
+                textPaint.textSize = 18f * density
+                canvas.drawText("3D WORLD MAP (PHASE 2+ HUD)", width * 0.5f, height * 0.48f, textPaint)
+            }
+        }
+
+        // Draw virtual joystick & crosshair only during active gameplay
         if (mode == NativeBridge.MODE_PLAYING) {
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            val arm = 8f * density
+            strokePaint.color = Color.argb(215, 244, 248, 224)
+            canvas.drawLine(cx - arm, cy, cx - arm * 0.3f, cy, strokePaint)
+            canvas.drawLine(cx + arm * 0.3f, cy, cx + arm, cy, strokePaint)
+            canvas.drawLine(cx, cy - arm, cx, cy - arm * 0.3f, strokePaint)
+            canvas.drawLine(cx, cy + arm * 0.3f, cx, cy + arm, strokePaint)
+
             fillPaint.color = Color.argb(95, 22, 12, 14)
             canvas.drawCircle(joyCenterX, joyCenterY, joyRadius, fillPaint)
             strokePaint.color = Color.argb(175, 220, 108, 48)

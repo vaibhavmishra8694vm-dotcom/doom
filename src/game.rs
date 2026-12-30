@@ -2,9 +2,13 @@
 
 use crate::audio::{AudioQueue, SoundEvent};
 use crate::entities::{Enemy, EnemyKind, Particle, Player, ProjKind, Projectile, Prop, PropKind, WeaponKind};
-use crate::math::{clamp, rgb, rgb_to_abgr, wrap_angle, Rng};
-use crate::renderer::{RenderState, Renderer, ScreenMode, FB_H, FB_W};
+#[cfg(feature = "cpu-renderer")]
+use crate::math::rgb_to_abgr;
+use crate::math::{clamp, rgb, wrap_angle, Rng};
+#[cfg(feature = "cpu-renderer")]
+use crate::renderer::{RenderState, Renderer, FB_H, FB_W};
 use crate::textures::TextureAtlas;
+use crate::types::ScreenMode;
 use crate::world::{SpawnKind, TileKind, World};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -51,6 +55,7 @@ pub struct Game {
     pub projectiles: Vec<Projectile>,
     pub particles: Vec<Particle>,
     pub atlas: TextureAtlas,
+    #[cfg(feature = "cpu-renderer")]
     pub renderer: Renderer,
     pub audio: AudioQueue,
     pub rng: Rng,
@@ -61,6 +66,7 @@ pub struct Game {
     pub banner_timer: f32,
     pub nearby_prompt: String,
     pub best_score: u32,
+    #[cfg(feature = "cpu-renderer")]
     pub abgr_fb: Vec<u32>,
     seed_counter: u64,
 }
@@ -76,6 +82,7 @@ impl Game {
             projectiles: Vec::new(),
             particles: Vec::new(),
             atlas,
+            #[cfg(feature = "cpu-renderer")]
             renderer: Renderer::new(),
             audio: AudioQueue::new(),
             rng: Rng::new(seed ^ 0xCAFE_BABE_1234_5678),
@@ -86,10 +93,12 @@ impl Game {
             banner_timer: 0.0,
             nearby_prompt: String::new(),
             best_score: 0,
+            #[cfg(feature = "cpu-renderer")]
             abgr_fb: vec![0u32; FB_W * FB_H],
             seed_counter: seed,
         };
         game.ingest_world_spawns();
+        #[cfg(feature = "cpu-renderer")]
         game.render();
         game
     }
@@ -1050,6 +1059,7 @@ impl Game {
         }
     }
 
+    #[cfg(feature = "cpu-renderer")]
     pub fn render(&mut self) {
         let rs = RenderState {
             world: &self.world,
@@ -1071,6 +1081,7 @@ impl Game {
     }
 
     /// Convert framebuffer (0x00RRGGBB) to little-endian RGBA (0xAABBGGRR) for Web Canvas ImageData.
+    #[cfg(feature = "cpu-renderer")]
     pub fn update_abgr_framebuffer(&mut self) -> *const u32 {
         for (dst, &src) in self.abgr_fb.iter_mut().zip(self.renderer.fb.iter()) {
             *dst = rgb_to_abgr(src);
@@ -1079,6 +1090,7 @@ impl Game {
     }
 
     /// Write current framebuffer as a binary PPM image (useful for headless visual verification).
+    #[cfg(feature = "cpu-renderer")]
     pub fn save_ppm(&self, path: &str) -> std::io::Result<()> {
         use std::io::Write;
         let mut out = Vec::with_capacity(32 + FB_W * FB_H * 3);
@@ -1127,9 +1139,12 @@ mod tests {
         assert!(game.player.x > start_x, "Player should advance down the road");
         assert!(game.player.ammo[0] < start_ammo, "Firing shotgun should consume ammo");
 
-        game.render();
-        let non_black = game.renderer.fb.iter().filter(|&&c| c != 0).count();
-        assert!(non_black > FB_W * FB_H / 2, "Rendered frame should be richly populated");
+        #[cfg(feature = "cpu-renderer")]
+        {
+            game.render();
+            let non_black = game.renderer.fb.iter().filter(|&&c| c != 0).count();
+            assert!(non_black > FB_W * FB_H / 2, "Rendered frame should be richly populated");
+        }
     }
 
     #[test]

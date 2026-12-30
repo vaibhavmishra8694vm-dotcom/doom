@@ -1,17 +1,64 @@
 //! JNI bridge for Android (`com.example.doom.NativeBridge`), gated behind the `android` feature.
+//! Drives the Phase 1 `wgpu` 3D renderer directly onto Android's `ANativeWindow` surface
+//! (Vulkan primary, GLES3 fallback).
 
+use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::Mutex;
 
-use jni::objects::{JClass, JIntArray};
+use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jfloat, jint, jlong};
 use jni::JNIEnv;
+use raw_window_handle::{
+    AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle,
+};
 
 use crate::game::{Game, InputState};
-use crate::renderer::{ScreenMode, FB_H, FB_W};
+use crate::gpu::GpuRenderer;
+use crate::types::{ScreenMode, FB_H, FB_W};
+
+struct AndroidWindow(NonNull<c_void>);
+
+// Guarded exclusively by ANDROID_STATE mutex; released only after wgpu::Surface is dropped.
+unsafe impl Send for AndroidWindow {}
+unsafe impl Sync for AndroidWindow {}
+
+impl AndroidWindow {
+    fn raw_target(&self) -> wgpu::SurfaceTargetUnsafe {
+        let win_handle = AndroidNdkWindowHandle::new(self.0);
+        let disp_handle = AndroidDisplayHandle::new();
+        wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: RawDisplayHandle::Android(disp_handle),
+            raw_window_handle: RawWindowHandle::AndroidNdk(win_handle),
+        }
+    }
+}
+
+impl Drop for AndroidWindow {
+    fn drop(&mut self) {
+        #[cfg(target_os = "android")]
+        unsafe {
+            ndk_sys::ANativeWindow_release(self.0.as_ptr().cast());
+        }
+    }
+}
 
 struct AndroidState {
     game: Game,
-    argb_buf: Vec<i32>,
+    /// IMPORTANT: `gpu` must drop/detach BEFORE `window` is released!
+    gpu: Option<GpuRenderer>,
+    window: Option<AndroidWindow>,
+    last_error: String,
+}
+
+impl Drop for AndroidState {
+    fn drop(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.detach_surface();
+        }
+        self.gpu = None;
+        self.window = None;
+    }
 }
 
 static ANDROID_STATE: Mutex<Option<AndroidState>> = Mutex::new(None);
@@ -57,8 +104,113 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeInit(
     let mut state = lock_state();
     *state = Some(AndroidState {
         game: Game::new((seed as u64) ^ 0xD00D_2026),
-        argb_buf: vec![0xFF00_0000u32 as i32; FB_W * FB_H],
+        gpu: None,
+        window: None,
+        last_error: String::new(),
     });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeAttachSurface<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    surface: JObject<'a>,
+    width: jint,
+    height: jint,
+) -> JString<'a> {
+    let status = attach_surface_impl(&env, &surface, width.max(1) as u32, height.max(1) as u32);
+    env.new_string(status)
+        .unwrap_or_else(|_| env.new_string("ERR").expect("new_string"))
+}
+
+#[cfg(target_os = "android")]
+fn attach_surface_impl(env: &JNIEnv<'_>, surface: &JObject<'_>, width: u32, height: u32) -> String {
+    let raw_win = unsafe {
+        ndk_sys::ANativeWindow_fromSurface(env.get_native_interface().cast(), surface.as_raw())
+    };
+    let Some(ptr) = NonNull::new(raw_win.cast::<c_void>()) else {
+        return "ERR:ANativeWindow_fromSurface returned null".to_string();
+    };
+    let new_win = AndroidWindow(ptr);
+
+    let mut state_opt = lock_state();
+    let Some(state) = state_opt.as_mut() else {
+        return "ERR:Engine not initialized".to_string();
+    };
+
+    // Safely detach old surface before releasing old ANativeWindow
+    if let Some(gpu) = &mut state.gpu {
+        gpu.detach_surface();
+    }
+    state.window = None;
+
+    if let Some(gpu) = &mut state.gpu {
+        let res = unsafe { gpu.reattach_unsafe_surface(new_win.raw_target(), width, height) };
+        match res {
+            Ok(()) => {
+                let backend = gpu.backend_name().to_string();
+                state.window = Some(new_win);
+                state.last_error.clear();
+                return backend;
+            }
+            Err(e) => {
+                // Re-init fresh if previous device/surface became incompatible
+                state.gpu = None;
+                state.last_error = e;
+            }
+        }
+    }
+
+    let res = unsafe {
+        GpuRenderer::new_from_unsafe_target(|| new_win.raw_target(), width, height)
+    };
+    match res {
+        Ok(gpu) => {
+            let backend = gpu.backend_name().to_string();
+            state.gpu = Some(gpu);
+            state.window = Some(new_win);
+            state.last_error.clear();
+            backend
+        }
+        Err(e) => {
+            state.last_error = e.clone();
+            format!("ERR:{e}")
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn attach_surface_impl(_env: &JNIEnv<'_>, _surface: &JObject<'_>, _width: u32, _height: u32) -> String {
+    "ERR:Not running on Android".to_string()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeResizeSurface(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    width: jint,
+    height: jint,
+) {
+    let mut state_opt = lock_state();
+    if let Some(state) = state_opt.as_mut() {
+        if let Some(gpu) = &mut state.gpu {
+            gpu.resize(width.max(1) as u32, height.max(1) as u32);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeDetachSurface(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    let mut state_opt = lock_state();
+    if let Some(state) = state_opt.as_mut() {
+        if let Some(gpu) = &mut state.gpu {
+            gpu.detach_surface();
+        }
+        state.window = None;
+    }
 }
 
 #[no_mangle]
@@ -150,7 +302,6 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativePauseIfPlaying(
     if let Some(state) = state_opt.as_mut() {
         if state.game.screen_mode == ScreenMode::Playing {
             state.game.screen_mode = ScreenMode::Paused;
-            state.game.render();
         }
     }
 }
@@ -167,16 +318,17 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeRestart(
     let mut state_opt = lock_state();
     if let Some(state) = state_opt.as_mut() {
         state.game.start_new_run();
-        state.game.render();
+        if let Some(gpu) = &mut state.gpu {
+            gpu.clear_chunk_cache();
+        }
     }
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_doom_NativeBridge_nativeStepAndRender(
-    env: JNIEnv<'_>,
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeStepAndRenderGpu(
+    _env: JNIEnv<'_>,
     _class: JClass<'_>,
     dt: jfloat,
-    out_pixels: JIntArray<'_>,
 ) -> jint {
     let input_snapshot = {
         let mut i = lock_input();
@@ -190,15 +342,18 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeStepAndRender(
         return ScreenMode::Title as jint;
     };
 
+    let prev_mode = state.game.screen_mode;
     state.game.update(dt, &input_snapshot);
-    state.game.render();
-
-    // Android Bitmap.Config.ARGB_8888 expects 0xAARRGGBB ints, matching renderer.fb's 0x00RRGGBB directly.
-    for (dst, &src) in state.argb_buf.iter_mut().zip(state.game.renderer.fb.iter()) {
-        *dst = (src | 0xFF00_0000) as i32;
+    if (prev_mode == ScreenMode::Title || prev_mode == ScreenMode::GameOver)
+        && state.game.screen_mode == ScreenMode::Playing
+    {
+        if let Some(gpu) = &mut state.gpu {
+            gpu.clear_chunk_cache();
+        }
     }
-
-    let _ = env.set_int_array_region(&out_pixels, 0, &state.argb_buf);
+    if let Some(gpu) = &mut state.gpu {
+        gpu.render_frame(&state.game);
+    }
     state.game.screen_mode as jint
 }
 
@@ -226,4 +381,36 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetMode(
     } else {
         0
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetHudStats<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+) -> JString<'a> {
+    let state_opt = lock_state();
+    let text = if let Some(state) = state_opt.as_ref() {
+        let p = &state.game.player;
+        let biome = state.game.world.biome_at(p.x, p.y).name();
+        let backend = state
+            .gpu
+            .as_ref()
+            .map(|g| g.backend_name())
+            .unwrap_or("NO-GPU");
+        format!(
+            "wgpu:{} | {} | HP:{} AR:{} AM:{} | K:{} PRT:{} SCR:{}",
+            backend,
+            biome,
+            p.hp.ceil() as i32,
+            p.armor.ceil() as i32,
+            p.ammo[p.weapon.index()],
+            p.kills,
+            p.portals_sealed,
+            p.score
+        )
+    } else {
+        "INIT...".to_string()
+    };
+    env.new_string(text)
+        .unwrap_or_else(|_| env.new_string("").expect("new_string"))
 }

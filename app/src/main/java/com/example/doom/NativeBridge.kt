@@ -1,7 +1,9 @@
 package com.example.doom
 
+import android.view.Surface
+
 /**
- * JNI bridge to the Rust DOOM open-world engine (`libdoom.so`).
+ * JNI bridge to the Rust DOOM open-world engine (`libdoom.so`, Phase 1 wgpu 3D renderer).
  */
 object NativeBridge {
     const val KEY_FORWARD = 1 shl 0
@@ -47,6 +49,9 @@ object NativeBridge {
     }
 
     external fun nativeInit(seed: Long)
+    external fun nativeAttachSurface(surface: Surface, width: Int, height: Int): String
+    external fun nativeResizeSurface(width: Int, height: Int)
+    external fun nativeDetachSurface()
     external fun nativeWidth(): Int
     external fun nativeHeight(): Int
     external fun nativeSetKeys(mask: Int)
@@ -54,7 +59,8 @@ object NativeBridge {
     external fun nativeAddLook(dx: Float, dy: Float)
     external fun nativePauseIfPlaying()
     external fun nativeRestart()
-    external fun nativeStepAndRender(dt: Float, outPixels: IntArray): Int
+    external fun nativeStepAndRenderGpu(dt: Float): Int
     external fun nativePopSound(): Int
     external fun nativeGetMode(): Int
+    external fun nativeGetHudStats(): String
 }

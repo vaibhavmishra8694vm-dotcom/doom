@@ -26,9 +26,12 @@ class MainActivity : AppCompatActivity() {
 
         audio = DoomAudio(this)
         controlsView = TouchControlsView(this, audio)
-        gameView = DoomGameView(this, audio) { mode ->
-            controlsView.setGameMode(mode)
-        }
+        gameView = DoomGameView(
+            this,
+            audio,
+            onModeChanged = { mode -> controlsView.setGameMode(mode) },
+            onHudUpdate = { stats -> controlsView.setHudText(stats) }
+        )
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(android.graphics.Color.BLACK)

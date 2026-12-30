@@ -143,6 +143,17 @@ impl ApplicationHandler for App {
                         KeyCode::Digit2 => edge.weapon_slot = 2,
                         KeyCode::Digit3 => edge.weapon_slot = 3,
                         KeyCode::Digit4 => edge.weapon_slot = 4,
+                        KeyCode::F2 => {
+                            if let Some(gpu) = &mut self.gpu {
+                                let next = gpu.quality().next();
+                                gpu.set_quality(next);
+                                println!(
+                                    "[doom-3d] Quality: {} | HDR: {}",
+                                    next.short_name(),
+                                    gpu.hdr_status_name()
+                                );
+                            }
+                        }
                         _ => {}
                     }
                     self.game.update(0.001, &edge);
@@ -165,6 +176,18 @@ impl ApplicationHandler for App {
                 self.game.update(dt, &input);
                 if let Some(gpu) = &mut self.gpu {
                     gpu.render_frame(&self.game);
+                    if cfg!(debug_assertions) {
+                        if let Some(w) = &self.window {
+                            let fps = (1.0 / dt.max(0.0001)).round() as u32;
+                            w.set_title(&format!(
+                                "DOOM 3D | {} HDR:{} Q:{} | {} FPS",
+                                gpu.backend_name(),
+                                gpu.hdr_status_name(),
+                                gpu.quality().short_name(),
+                                fps
+                            ));
+                        }
+                    }
                 }
                 if let Some(w) = &self.window {
                     w.request_redraw();

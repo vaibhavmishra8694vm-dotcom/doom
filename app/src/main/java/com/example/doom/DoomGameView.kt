@@ -13,7 +13,8 @@ class DoomGameView(
     context: Context,
     private val audio: DoomAudio,
     private val onModeChanged: (Int) -> Unit,
-    private val onHudUpdate: (String) -> Unit
+    private val onHudUpdate: (String) -> Unit,
+    private val onFpsUpdate: (Int) -> Unit
 ) : SurfaceView(context), SurfaceHolder.Callback {
 
     @Volatile
@@ -52,6 +53,8 @@ class DoomGameView(
 
     private fun runLoop() {
         var lastNs = System.nanoTime()
+        var fpsStartNs = lastNs
+        var fpsFrames = 0
         val targetFrameNs = 16_666_667L // ~60 FPS target
 
         while (running) {
@@ -83,12 +86,24 @@ class DoomGameView(
                 safety++
             }
 
-            // Refresh compact Phase 1 HUD readout ~6 times/sec
+            // Refresh HUD readout ~6 times/sec
             hudTick++
             if (hudTick >= 10) {
                 hudTick = 0
                 val stats = NativeBridge.nativeGetHudStats()
                 post { onHudUpdate(stats) }
+            }
+
+            // Debug-only FPS counter
+            if (BuildConfig.DEBUG) {
+                fpsFrames++
+                val fpsElapsed = now - fpsStartNs
+                if (fpsElapsed >= 500_000_000L) {
+                    val fps = ((fpsFrames * 1_000_000_000L) / fpsElapsed).toInt()
+                    fpsFrames = 0
+                    fpsStartNs = now
+                    post { onFpsUpdate(fps) }
+                }
             }
 
             val elapsed = System.nanoTime() - now

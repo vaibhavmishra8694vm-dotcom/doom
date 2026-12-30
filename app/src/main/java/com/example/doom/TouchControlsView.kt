@@ -23,7 +23,7 @@ class TouchControlsView(
 ) : View(context) {
 
     private enum class BtnId {
-        FIRE, JUMP, DASH, SPRINT, W1, W2, W3, W4, MAP, PAUSE, START_RESTART, RESUME, SFX
+        FIRE, JUMP, DASH, SPRINT, W1, W2, W3, W4, MAP, PAUSE, START_RESTART, RESUME, SFX, QUALITY
     }
 
     private data class TouchBtn(
@@ -47,6 +47,7 @@ class TouchControlsView(
         TouchBtn(BtnId.MAP, "MAP"),
         TouchBtn(BtnId.PAUSE, "II"),
         TouchBtn(BtnId.SFX, "SFX"),
+        TouchBtn(BtnId.QUALITY, "Q:MED"),
         TouchBtn(BtnId.START_RESTART, "START"),
         TouchBtn(BtnId.RESUME, "PLAY")
     )
@@ -54,11 +55,20 @@ class TouchControlsView(
     private var mode: Int = NativeBridge.MODE_TITLE
     private var selectedWeapon: Int = 1
     private var sprintToggled: Boolean = false
-    private var hudText: String = "DOOM 3D (wgpu Phase 1)"
+    private var qualityLevel: Int = 1 // 0=LOW, 1=MED, 2=HIGH
+    private var debugFps: Int = 0
+    private var hudText: String = "DOOM 3D (HDR)"
 
     fun setHudText(text: String) {
         if (hudText != text) {
             hudText = text
+            invalidate()
+        }
+    }
+
+    fun setDebugFps(fps: Int) {
+        if (BuildConfig.DEBUG && debugFps != fps) {
+            debugFps = fps
             invalidate()
         }
     }
@@ -176,8 +186,9 @@ class TouchControlsView(
         // Top utility strip (avoid covering compass center & minimap corners)
         val topY = 10f * density
         val utilH = 32f * density
-        val utilW = 48f * density
+        val utilW = 54f * density
         btn(BtnId.SFX).rect.set(m, topY + 42f * density, m + utilW, topY + 42f * density + utilH)
+        btn(BtnId.QUALITY).rect.set(m + utilW + gap, topY + 42f * density, m + utilW * 2 + gap, topY + 42f * density + utilH)
         btn(BtnId.MAP).rect.set(wf - m - utilW * 2 - gap - 68f * density, topY, wf - m - utilW - gap - 68f * density, topY + utilH)
         btn(BtnId.PAUSE).rect.set(wf - m - utilW - 68f * density, topY, wf - m - 68f * density, topY + utilH)
 
@@ -200,17 +211,17 @@ class TouchControlsView(
                 btn(BtnId.START_RESTART).rect.set(wf - m - 88f * density, hf - m - 36f * density, wf - m, hf - m)
             }
             else -> {
-                // Quick restart icon tucked next to SFX on left edge
+                // Quick restart icon tucked under SFX on left edge
                 btn(BtnId.START_RESTART).rect.set(m, topY + 80f * density, m + utilW, topY + 80f * density + utilH)
             }
         }
     }
 
     private fun isVisible(id: BtnId): Boolean = when (mode) {
-        NativeBridge.MODE_TITLE -> id == BtnId.START_RESTART || id == BtnId.SFX
-        NativeBridge.MODE_GAME_OVER -> id == BtnId.START_RESTART || id == BtnId.SFX
-        NativeBridge.MODE_PAUSED -> id == BtnId.RESUME || id == BtnId.START_RESTART || id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX
-        NativeBridge.MODE_WORLD_MAP -> id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.START_RESTART
+        NativeBridge.MODE_TITLE -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY
+        NativeBridge.MODE_GAME_OVER -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY
+        NativeBridge.MODE_PAUSED -> id == BtnId.RESUME || id == BtnId.START_RESTART || id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY
+        NativeBridge.MODE_WORLD_MAP -> id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.START_RESTART
         else -> id != BtnId.RESUME
     }
 
@@ -221,6 +232,11 @@ class TouchControlsView(
             else -> "RESTART"
         }
         BtnId.SFX -> if (audio.muted) "MUTE" else "SFX"
+        BtnId.QUALITY -> when (qualityLevel) {
+            0 -> "Q:LOW"
+            2 -> "Q:HIGH"
+            else -> "Q:MED"
+        }
         BtnId.MAP -> if (mode == NativeBridge.MODE_WORLD_MAP) "CLOSE" else "MAP"
         else -> b.label
     }
@@ -363,6 +379,11 @@ class TouchControlsView(
                 audio.muted = !audio.muted
                 btn(BtnId.SFX).activeHighlight = audio.muted
             }
+            BtnId.QUALITY -> {
+                qualityLevel = (qualityLevel + 1) % 3
+                NativeBridge.nativeSetQuality(qualityLevel)
+                hudText = NativeBridge.nativeGetHudStats()
+            }
             BtnId.FIRE, BtnId.JUMP -> Unit // continuous via key mask
         }
     }
@@ -405,13 +426,30 @@ class TouchControlsView(
         canvas.drawText(hudText, hudRect.left + 10f * density, hy, textPaint)
         textPaint.textAlign = prevAlign
 
-        // Mode banners while Phase 1 GPU UI pass is not built yet
+        // Debug-only FPS counter (top-right, rendered AFTER ACES tone mapping)
+        if (BuildConfig.DEBUG && debugFps > 0) {
+            val fpsStr = "$debugFps FPS"
+            textPaint.textSize = 11f * density
+            val fw = textPaint.measureText(fpsStr) + 16f * density
+            val fpsRect = RectF(width - fw - 14f * density, 10f * density, width - 14f * density, 38f * density)
+            fillPaint.color = Color.argb(165, 16, 10, 12)
+            canvas.drawRoundRect(fpsRect, 5f * density, 5f * density, fillPaint)
+            strokePaint.color = Color.argb(210, 120, 232, 148)
+            canvas.drawRoundRect(fpsRect, 5f * density, 5f * density, strokePaint)
+            val prevColor = textPaint.color
+            textPaint.color = Color.rgb(138, 255, 168)
+            val fy = fpsRect.centerY() - (textPaint.descent() + textPaint.ascent()) * 0.5f
+            canvas.drawText(fpsStr, fpsRect.centerX(), fy, textPaint)
+            textPaint.color = prevColor
+        }
+
+        // Mode banners while GPU UI pass is not built yet
         when (mode) {
             NativeBridge.MODE_TITLE -> {
                 textPaint.textSize = 44f * density
                 canvas.drawText("DOOM 3D", width * 0.5f, height * 0.38f, textPaint)
                 textPaint.textSize = 14f * density
-                canvas.drawText("PHASE 1: wgpu 3D WORLD GEOMETRY", width * 0.5f, height * 0.46f, textPaint)
+                canvas.drawText("HDR + IBL + ACES + BLOOM", width * 0.5f, height * 0.46f, textPaint)
             }
             NativeBridge.MODE_PAUSED -> {
                 textPaint.textSize = 32f * density

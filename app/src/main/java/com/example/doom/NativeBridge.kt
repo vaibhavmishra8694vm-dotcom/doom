@@ -62,5 +62,7 @@ object NativeBridge {
     external fun nativeStepAndRenderGpu(dt: Float): Int
     external fun nativePopSound(): Int
     external fun nativeGetMode(): Int
+    external fun nativeSetQuality(level: Int)
+    external fun nativeGetQuality(): Int
     external fun nativeGetHudStats(): String
 }

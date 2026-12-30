@@ -30,7 +30,8 @@ class MainActivity : AppCompatActivity() {
             this,
             audio,
             onModeChanged = { mode -> controlsView.setGameMode(mode) },
-            onHudUpdate = { stats -> controlsView.setHudText(stats) }
+            onHudUpdate = { stats -> controlsView.setHudText(stats) },
+            onFpsUpdate = { fps -> controlsView.setDebugFps(fps) }
         )
 
         val root = FrameLayout(this).apply {

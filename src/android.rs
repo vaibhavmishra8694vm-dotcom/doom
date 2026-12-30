@@ -384,6 +384,37 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetMode(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeSetQuality(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    level: jint,
+) {
+    let mut state_opt = lock_state();
+    if let Some(state) = state_opt.as_mut() {
+        if let Some(gpu) = &mut state.gpu {
+            gpu.set_quality(crate::gpu::QualityPreset::from_u8(level.clamp(0, 2) as u8));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetQuality(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jint {
+    let state_opt = lock_state();
+    if let Some(state) = state_opt.as_ref() {
+        state
+            .gpu
+            .as_ref()
+            .map(|g| g.quality() as jint)
+            .unwrap_or(1)
+    } else {
+        1
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetHudStats<'a>(
     env: JNIEnv<'a>,
     _class: JClass<'a>,
@@ -392,21 +423,22 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetHudStats<'a>(
     let text = if let Some(state) = state_opt.as_ref() {
         let p = &state.game.player;
         let biome = state.game.world.biome_at(p.x, p.y).name();
-        let backend = state
+        let (backend, hdr, q) = state
             .gpu
             .as_ref()
-            .map(|g| g.backend_name())
-            .unwrap_or("NO-GPU");
+            .map(|g| (g.backend_name(), g.hdr_status_name(), g.quality().short_name()))
+            .unwrap_or(("NO-GPU", "OFF", "MED"));
         format!(
-            "wgpu:{} | {} | HP:{} AR:{} AM:{} | K:{} PRT:{} SCR:{}",
+            "{} HDR:{} Q:{} | {} | HP:{} AR:{} AM:{} | K:{} PRT:{}",
             backend,
+            hdr,
+            q,
             biome,
             p.hp.ceil() as i32,
             p.armor.ceil() as i32,
             p.ammo[p.weapon.index()],
             p.kills,
-            p.portals_sealed,
-            p.score
+            p.portals_sealed
         )
     } else {
         "INIT...".to_string()

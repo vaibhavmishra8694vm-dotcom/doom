@@ -327,15 +327,39 @@ impl GpuRenderer {
             wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
         };
 
-        let using_astc = adapter
+        let astc_supported = adapter
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+        let astc_formats_ok = if astc_supported {
+            let req_usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            let srgb_feats = adapter.get_texture_format_features(wgpu::TextureFormat::Astc {
+                block: wgpu::AstcBlock::B4x4,
+                channel: wgpu::AstcChannel::UnormSrgb,
+            });
+            let lin_feats = adapter.get_texture_format_features(wgpu::TextureFormat::Astc {
+                block: wgpu::AstcBlock::B4x4,
+                channel: wgpu::AstcChannel::Unorm,
+            });
+            srgb_feats.allowed_usages.contains(req_usage)
+                && srgb_feats
+                    .flags
+                    .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+                && lin_feats.allowed_usages.contains(req_usage)
+                && lin_feats
+                    .flags
+                    .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+        } else {
+            false
+        };
+        let using_astc = astc_supported && astc_formats_ok;
         let required_features = if using_astc {
             wgpu::Features::TEXTURE_COMPRESSION_ASTC
         } else {
             wgpu::Features::empty()
         };
-        eprintln!("[doom-wgpu] ASTC texture compression supported={using_astc}");
+        eprintln!(
+            "[doom-wgpu] ASTC 4x4 texture compression supported={using_astc} (feature={astc_supported}, formats_ok={astc_formats_ok})"
+        );
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {

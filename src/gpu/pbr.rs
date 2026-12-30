@@ -1,8 +1,8 @@
 //! Runtime PBR texture-array loader for `ground`, `concrete`, `brick`, and `metal`.
 //!
-//! - Uses **ASTC 6x6** compressed full mip chains (`DPBR` / `.pbmip`) when supported by the GPU.
+//! - Uses **ASTC 4x4** compressed full mip chains (`DPBR` / `.pbmip`) when supported by the GPU.
 //! - Falls back cleanly to uncompressed `Rgba8UnormSrgb` / `Rgba8Unorm` with CPU-generated
-//!   mipmaps (and normal renormalization) when ASTC is unavailable.
+//!   mipmaps (and normal renormalization) when ASTC is unavailable or invalid.
 //! - Color (`albedo`) maps are loaded as **sRGB**; data (`normal`, `roughness`, `ao`) as **linear**.
 //! - **Low** quality uploads starting from mip level 1 (`256x256`), cutting GPU VRAM & bandwidth 4x.
 //! - Any missing or corrupt texture logs its exact name and displays an obvious **magenta checker**.
@@ -12,6 +12,10 @@ pub const MAT_CONCRETE: u32 = 1;
 pub const MAT_BRICK: u32 = 2;
 pub const MAT_METAL: u32 = 3;
 pub const MAT_COUNT: u32 = 4;
+
+pub const ASTC_BLOCK_W: u32 = 4;
+pub const ASTC_BLOCK_H: u32 = 4;
+pub const ASTC_BLOCK_BYTES: u32 = 16;
 
 pub const MATERIAL_NAMES: [&str; MAT_COUNT as usize] = ["ground", "concrete", "brick", "metal"];
 pub const MAP_NAMES: [&str; 4] = ["albedo", "normal", "roughness", "ao"];
@@ -63,7 +67,7 @@ impl MaterialView {
     }
 }
 
-/// Decoded `DPBR` container (ASTC 6x6 mip chain).
+/// Decoded `DPBR` container (ASTC 4x4 mip chain).
 #[derive(Clone, Debug)]
 pub struct AstcMipChain {
     pub is_srgb: bool,
@@ -77,7 +81,7 @@ pub struct AstcMipChain {
 /// Raw texture source handed in from Android `AssetManager` (via JNI) or desktop disk.
 #[derive(Clone, Debug)]
 pub enum RawTextureSource {
-    /// Compressed `DPBR` ASTC 6x6 mip chain bytes.
+    /// Compressed `DPBR` ASTC 4x4 mip chain bytes.
     AstcPbmip(Vec<u8>),
     /// Uncompressed tightly-packed RGBA8 top-level pixels (`width * height * 4`).
     Rgba8 { width: u32, height: u32, pixels: Vec<u8> },
@@ -103,9 +107,31 @@ pub fn parse_dpbr(bytes: &[u8]) -> Result<AstcMipChain, String> {
     let width = u16::from_le_bytes([bytes[8], bytes[9]]);
     let height = u16::from_le_bytes([bytes[10], bytes[11]]);
     let mip_count = bytes[12] as usize;
-    if block_w != 6 || block_h != 6 || width == 0 || height == 0 || mip_count == 0 {
+    if block_w != ASTC_BLOCK_W as u8
+        || block_h != ASTC_BLOCK_H as u8
+        || width == 0
+        || height == 0
+        || mip_count == 0
+    {
         return Err(format!(
-            "unsupported DPBR params ({width}x{height}, {block_w}x{block_h}, {mip_count} mips)"
+            "unsupported DPBR params ({width}x{height}, {block_w}x{block_h}, {mip_count} mips; expected {ASTC_BLOCK_W}x{ASTC_BLOCK_H})"
+        ));
+    }
+    if (width as u32) % ASTC_BLOCK_W != 0 || (height as u32) % ASTC_BLOCK_H != 0 {
+        return Err(format!(
+            "DPBR base dimensions {width}x{height} are not a multiple of ASTC {ASTC_BLOCK_W}x{ASTC_BLOCK_H} block"
+        ));
+    }
+    let mut max_mips = 1usize;
+    let (mut tw, mut th) = (width as u32, height as u32);
+    while tw > 1 || th > 1 {
+        tw = (tw / 2).max(1);
+        th = (th / 2).max(1);
+        max_mips += 1;
+    }
+    if mip_count > max_mips {
+        return Err(format!(
+            "invalid DPBR mip count {mip_count} for {width}x{height} (max {max_mips})"
         ));
     }
 
@@ -122,19 +148,31 @@ pub fn parse_dpbr(bytes: &[u8]) -> Result<AstcMipChain, String> {
             bytes[offset + 3],
         ]) as usize;
         offset += 4;
-        if offset + len > bytes.len() {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| format!("length overflow at mip {m}"))?;
+        if end > bytes.len() {
             return Err(format!("truncated payload at mip {m}"));
         }
         let mw = (width as u32 >> m).max(1);
         let mh = (height as u32 >> m).max(1);
         let bx = mw.div_ceil(block_w as u32);
         let by = mh.div_ceil(block_h as u32);
-        let expected = (bx * by * 16) as usize;
+        let expected = (bx as usize)
+            .checked_mul(by as usize)
+            .and_then(|n| n.checked_mul(ASTC_BLOCK_BYTES as usize))
+            .ok_or_else(|| format!("expected size overflow at mip {m}"))?;
         if len != expected {
             return Err(format!("mip {m} size mismatch: got {len}, expected {expected}"));
         }
-        mips.push(bytes[offset..offset + len].to_vec());
-        offset += len;
+        mips.push(bytes[offset..end].to_vec());
+        offset = end;
+    }
+    if offset != bytes.len() {
+        return Err(format!(
+            "trailing bytes in DPBR: got {}, expected {offset}",
+            bytes.len()
+        ));
     }
 
     Ok(AstcMipChain {
@@ -352,13 +390,13 @@ impl MaterialTextureSet {
         let sources: [[RawTextureSource; 4]; 4] = std::array::from_fn(|_| {
             std::array::from_fn(|_| RawTextureSource::Missing)
         });
-        let (bind_group, missing_count) =
+        let (bind_group, missing_count, used_astc) =
             Self::build_gpu_arrays(device, queue, &bgl, &sampler, &sources, using_astc, start_mip);
         Self {
             bgl,
             bind_group,
             sampler,
-            using_astc,
+            using_astc: used_astc,
             sources,
             missing_count,
         }
@@ -402,7 +440,7 @@ impl MaterialTextureSet {
 
     /// Rebuild all 4 GPU texture arrays (e.g. after loading assets or toggling Low/Med/High).
     pub fn rebuild(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, start_mip: usize) {
-        let (bg, missing) = Self::build_gpu_arrays(
+        let (bg, missing, used_astc) = Self::build_gpu_arrays(
             device,
             queue,
             &self.bgl,
@@ -413,6 +451,7 @@ impl MaterialTextureSet {
         );
         self.bind_group = bg;
         self.missing_count = missing;
+        self.using_astc = used_astc;
     }
 
     fn build_gpu_arrays(
@@ -423,13 +462,33 @@ impl MaterialTextureSet {
         sources: &[[RawTextureSource; 4]; 4],
         using_astc: bool,
         start_mip: usize,
-    ) -> (wgpu::BindGroup, u32) {
+    ) -> (wgpu::BindGroup, u32, bool) {
+        let mut all_astc =
+            using_astc && device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+        if using_astc && !all_astc {
+            log_pbr(
+                "Device does not have TEXTURE_COMPRESSION_ASTC enabled — falling back to RGBA8/magenta checker",
+            );
+        }
+
         let mut missing_count = 0u32;
         let views: [wgpu::TextureView; 4] = std::array::from_fn(|slot| {
             let is_srgb = slot == SLOT_ALBEDO;
             let is_normal = slot == SLOT_NORMAL;
-            let (view, missed) = if using_astc {
-                upload_astc_array(device, queue, sources, slot, is_srgb, start_mip)
+            let (view, missed) = if all_astc {
+                match upload_astc_array(device, queue, sources, slot, is_srgb, start_mip) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        log_pbr(&format!(
+                            "ASTC upload failed for slot '{}' ({e}) — falling back to RGBA8/magenta checker",
+                            MAP_NAMES[slot]
+                        ));
+                        all_astc = false;
+                        upload_rgba_array(
+                            device, queue, sources, slot, is_srgb, is_normal, start_mip,
+                        )
+                    }
+                }
             } else {
                 upload_rgba_array(device, queue, sources, slot, is_srgb, is_normal, start_mip)
             };
@@ -463,7 +522,7 @@ impl MaterialTextureSet {
                 },
             ],
         });
-        (bg, missing_count)
+        (bg, missing_count, all_astc)
     }
 }
 
@@ -474,29 +533,59 @@ fn upload_astc_array(
     slot: usize,
     is_srgb: bool,
     start_mip: usize,
-) -> (wgpu::TextureView, u32) {
+) -> Result<(wgpu::TextureView, u32), String> {
     let fallback_bytes = if is_srgb {
         MISSING_SRGB_PBMIP
     } else {
         MISSING_LINEAR_PBMIP
     };
-    let fallback_chain = parse_dpbr(fallback_bytes).expect("embedded magenta checker DPBR valid");
-    let skip = start_mip.min(fallback_chain.mips.len().saturating_sub(1));
+    let fallback_chain = parse_dpbr(fallback_bytes)
+        .map_err(|e| format!("embedded magenta checker DPBR invalid: {e}"))?;
+    if fallback_chain.is_srgb != is_srgb
+        || fallback_chain.block_w != ASTC_BLOCK_W as u8
+        || fallback_chain.block_h != ASTC_BLOCK_H as u8
+    {
+        return Err(format!(
+            "embedded magenta checker DPBR params mismatch (srgb={}, block={}x{})",
+            fallback_chain.is_srgb, fallback_chain.block_w, fallback_chain.block_h
+        ));
+    }
+
+    // Clamp start_mip so the base uploaded level stays an exact multiple of the ASTC 4x4 block.
+    let mut skip = start_mip.min(fallback_chain.mips.len().saturating_sub(1));
+    while skip > 0 {
+        let w = (fallback_chain.width as u32 >> skip).max(1);
+        let h = (fallback_chain.height as u32 >> skip).max(1);
+        if w % ASTC_BLOCK_W == 0 && h % ASTC_BLOCK_H == 0 {
+            break;
+        }
+        skip -= 1;
+    }
     let target_w = (fallback_chain.width as u32 >> skip).max(1);
     let target_h = (fallback_chain.height as u32 >> skip).max(1);
+    if target_w % ASTC_BLOCK_W != 0 || target_h % ASTC_BLOCK_H != 0 {
+        return Err(format!(
+            "dimensions {target_w}x{target_h} are not a multiple of ASTC {ASTC_BLOCK_W}x{ASTC_BLOCK_H} block"
+        ));
+    }
     let mip_count = (fallback_chain.mips.len() - skip) as u32;
+    if mip_count == 0 {
+        return Err("empty ASTC mip chain".to_string());
+    }
 
     let format = wgpu::TextureFormat::Astc {
-        block: wgpu::AstcBlock::B6x6,
+        block: wgpu::AstcBlock::B4x4,
         channel: if is_srgb {
             wgpu::AstcChannel::UnormSrgb
         } else {
             wgpu::AstcChannel::Unorm
         },
     };
+    let label = format!("doom-pbr-astc-{}", MAP_NAMES[slot]);
 
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(&format!("doom-pbr-astc-{}", MAP_NAMES[slot])),
+        label: Some(&label),
         size: wgpu::Extent3d {
             width: target_w,
             height: target_h,
@@ -509,13 +598,19 @@ fn upload_astc_array(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
+    if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        return Err(format!("create_texture failed for '{label}': {err}"));
+    }
 
     let mut missing = 0u32;
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
     for mat in 0..MAT_COUNT as usize {
         let parsed = match &sources[mat][slot] {
             RawTextureSource::AstcPbmip(bytes) => match parse_dpbr(bytes) {
                 Ok(chain)
-                    if chain.width == fallback_chain.width
+                    if chain.block_w == ASTC_BLOCK_W as u8
+                        && chain.block_h == ASTC_BLOCK_H as u8
+                        && chain.width == fallback_chain.width
                         && chain.height == fallback_chain.height
                         && chain.mips.len() == fallback_chain.mips.len()
                         && chain.is_srgb == is_srgb =>
@@ -524,8 +619,15 @@ fn upload_astc_array(
                 }
                 Ok(chain) => {
                     log_pbr(&format!(
-                        "Texture {}/{}.pbmip mismatch ({}x{} srgb={}) — using magenta checker",
-                        MATERIAL_NAMES[mat], MAP_NAMES[slot], chain.width, chain.height, chain.is_srgb
+                        "Texture {}/{}.pbmip mismatch ({}x{} block={}x{} mips={} srgb={}) — using magenta checker",
+                        MATERIAL_NAMES[mat],
+                        MAP_NAMES[slot],
+                        chain.width,
+                        chain.height,
+                        chain.block_w,
+                        chain.block_h,
+                        chain.mips.len(),
+                        chain.is_srgb
                     ));
                     None
                 }
@@ -553,23 +655,41 @@ fn upload_astc_array(
             }
         };
 
-        let chain = if let Some(c) = parsed.as_ref() {
-            c
-        } else {
-            missing += 1;
-            &fallback_chain
-        };
+        let mut mat_missing = parsed.is_none();
+        let chain = parsed.as_ref().unwrap_or(&fallback_chain);
 
         for dst_mip in 0..mip_count {
             let src_mip = skip + dst_mip as usize;
             let mw = (target_w >> dst_mip).max(1);
             let mh = (target_h >> dst_mip).max(1);
-            let bx = mw.div_ceil(6);
-            let by = mh.div_ceil(6);
+            let bx = mw.div_ceil(ASTC_BLOCK_W);
+            let by = mh.div_ceil(ASTC_BLOCK_H);
             // wgpu requires physical block-multiple extent on compressed uploads
-            let upload_w = bx * 6;
-            let upload_h = by * 6;
-            let bpr = bx * 16;
+            let upload_w = bx * ASTC_BLOCK_W;
+            let upload_h = by * ASTC_BLOCK_H;
+            let bpr = bx * ASTC_BLOCK_BYTES;
+            let expected_bytes = (bx * by * ASTC_BLOCK_BYTES) as usize;
+            let data = match chain.mips.get(src_mip) {
+                Some(d) if d.len() == expected_bytes => d.as_slice(),
+                _ => match fallback_chain.mips.get(src_mip) {
+                    Some(fd) if fd.len() == expected_bytes => {
+                        if !mat_missing {
+                            log_pbr(&format!(
+                                "Texture {}/{}.pbmip mip {src_mip} ({mw}x{mh}) invalid length — using magenta checker",
+                                MATERIAL_NAMES[mat], MAP_NAMES[slot]
+                            ));
+                            mat_missing = true;
+                        }
+                        fd.as_slice()
+                    }
+                    _ => {
+                        let _ = pollster::block_on(device.pop_error_scope());
+                        return Err(format!(
+                            "ASTC mip {src_mip} ({mw}x{mh}) data missing or wrong length (expected {expected_bytes})"
+                        ));
+                    }
+                },
+            };
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &tex,
@@ -581,26 +701,33 @@ fn upload_astc_array(
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
-                &chain.mips[src_mip],
+                data,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(bpr),
                     rows_per_image: Some(by),
                 },
                 wgpu::Extent3d {
-                    width: upload_w.min(target_w.div_ceil(6) * 6),
-                    height: upload_h.min(target_h.div_ceil(6) * 6),
+                    width: upload_w,
+                    height: upload_h,
                     depth_or_array_layers: 1,
                 },
             );
         }
+
+        if mat_missing {
+            missing += 1;
+        }
+    }
+    if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        return Err(format!("write_texture failed for '{label}': {err}"));
     }
 
     let view = tex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
-    (view, missing)
+    Ok((view, missing))
 }
 
 fn upload_rgba_array(

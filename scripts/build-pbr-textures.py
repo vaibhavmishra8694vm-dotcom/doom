@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Download CC0 PBR texture sets from Poly Haven and build compact runtime assets:
-  - 512x512 ASTC 6x6 full mip chain (.pbmip, 10 mip levels 512..1)
+  - 512x512 ASTC 4x4 full mip chain (.pbmip, 10 mip levels 512..1)
   - 512x512 JPEG q84 fallback (.jpg) for GPUs without ASTC support
   - Tiny astcenc-encoded magenta/black checker (.pbmip) for missing-texture fallback
 
@@ -20,8 +20,8 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "app" / "src" / "main" / "assets" / "pbr"
 SIZE = 512
-BLOCK_W = 6
-BLOCK_H = 6
+BLOCK_W = 4
+BLOCK_H = 4
 
 # Poly Haven CC0 1.0 texture slugs -> local material folder
 MATERIALS = {
@@ -95,7 +95,17 @@ def build_pbmip(src_img: Image.Image, out_path: Path, is_srgb: bool, is_normal: 
         subprocess.run(cmd, check=True)
         raw = astc_path.read_bytes()
         assert raw[:4] == b"\x13\xab\xa1\x5c", f"Unexpected ASTC magic in {astc_path}"
-        mips.append(raw[16:])  # strip 16-byte .astc file header
+        assert raw[4] == BLOCK_W and raw[5] == BLOCK_H and raw[6] == 1, (
+            f"Unexpected ASTC block dims {raw[4]}x{raw[5]}x{raw[6]} in {astc_path}"
+        )
+        payload = raw[16:]  # strip 16-byte .astc file header
+        bx = (w + BLOCK_W - 1) // BLOCK_W
+        by = (h + BLOCK_H - 1) // BLOCK_H
+        expected_len = bx * by * 16
+        assert len(payload) == expected_len, (
+            f"Unexpected ASTC payload len for {w}x{h}: got {len(payload)}, expected {expected_len}"
+        )
+        mips.append(payload)
 
         if w == 1 and h == 1:
             break
@@ -176,7 +186,7 @@ def main() -> None:
                 jpg_path = mat_dir / f"{map_name}.jpg"
                 base.save(jpg_path, "JPEG", quality=84, optimize=True)
 
-                # Save ASTC 6x6 full mip chain
+                # Save ASTC 4x4 full mip chain
                 pbmip_path = mat_dir / f"{map_name}.pbmip"
                 build_pbmip(img, pbmip_path, is_srgb, is_normal, tmp_dir)
                 print(

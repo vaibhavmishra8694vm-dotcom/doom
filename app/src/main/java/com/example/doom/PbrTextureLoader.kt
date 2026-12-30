@@ -10,7 +10,7 @@ import java.nio.ByteBuffer
  * Loads the CC0 PBR texture sets (`ground`, `concrete`, `brick`, `metal` x
  * `albedo`, `normal`, `roughness`, `ao`) from APK `assets/pbr/`.
  *
- * - Prefers compressed ASTC 6x6 full mip chains (`.pbmip`) when supported by the GPU.
+ * - Prefers compressed ASTC 4x4 full mip chains (`.pbmip`) when supported by the GPU.
  * - Falls back to decoding `.jpg` via Android's built-in `BitmapFactory` into RGBA8.
  * - Logs the exact asset name and triggers the magenta-checker fallback on any failure.
  */

@@ -72,6 +72,8 @@ object NativeBridge {
     external fun nativeFinalizePbrTextures()
     external fun nativeSetMaterialView(mode: Int)
     external fun nativeGetMaterialView(): Int
+    external fun nativeSetShadowMode(mode: Int)
+    external fun nativeGetShadowMode(): Int
     external fun nativeTakeLastPanic(): String
     external fun nativeGetHudStats(): String
 }

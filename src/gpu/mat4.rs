@@ -28,8 +28,18 @@ impl Vec3 {
     }
 
     #[inline]
+    pub fn add(self, o: Self) -> Self {
+        Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+
+    #[inline]
     pub fn sub(self, o: Self) -> Self {
         Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+
+    #[inline]
+    pub fn scale(self, s: f32) -> Self {
+        Self::new(self.x * s, self.y * s, self.z * s)
     }
 
     #[inline]
@@ -71,6 +81,19 @@ impl Mat4 {
             [0.0, f, 0.0, 0.0],
             [0.0, 0.0, far * nf, -1.0],
             [0.0, 0.0, near * far * nf, 0.0],
+        ])
+    }
+
+    /// Right-handed orthographic projection mapping depth to [0, 1] for wgpu.
+    pub fn ortho_rh_zo(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Self {
+        let rl = 1.0 / (right - left);
+        let tb = 1.0 / (top - bottom);
+        let nf = 1.0 / (near - far);
+        Self([
+            [2.0 * rl, 0.0, 0.0, 0.0],
+            [0.0, 2.0 * tb, 0.0, 0.0],
+            [0.0, 0.0, nf, 0.0],
+            [-(right + left) * rl, -(top + bottom) * tb, near * nf, 1.0],
         ])
     }
 

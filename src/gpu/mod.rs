@@ -13,6 +13,7 @@ pub mod ibl;
 pub mod mat4;
 pub mod mesh;
 pub mod pbr;
+pub mod shadows;
 
 use std::collections::HashMap;
 
@@ -26,6 +27,7 @@ use ibl::{biome_exposure, biome_index, biome_sun_color, biome_sun_dir, srgb_u32_
 use mat4::{Mat4, Vec3};
 use mesh::{build_chunk_mesh, build_dynamic_mesh, Vertex};
 use pbr::{MaterialTextureSet, MaterialView, RawTextureSource};
+use shadows::{ShadowMode, ShadowSystem};
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +197,7 @@ pub struct GpuRenderer {
     ibl: IblSet,
     pbr: MaterialTextureSet,
     material_view: MaterialView,
+    shadows: ShadowSystem,
     post_bgl: wgpu::BindGroupLayout,
     post_sampler: wgpu::Sampler,
     bright_buf: wgpu::Buffer,
@@ -438,6 +441,9 @@ impl GpuRenderer {
             }
         }
 
+        // Build Cascaded Shadow Maps (safely disables & logs if GPU cannot allocate)
+        let shadows = ShadowSystem::new(&adapter, &device, QualityPreset::Medium);
+
         // Globals uniform
         let init_globals = GlobalsUniform {
             view_proj: Mat4::identity().0,
@@ -486,7 +492,7 @@ impl GpuRenderer {
 
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("doom-scene-pipeline-layout"),
-            bind_group_layouts: &[&globals_bgl, &ibl.bgl, &pbr.bgl],
+            bind_group_layouts: &[&globals_bgl, &ibl.bgl, &pbr.bgl, &shadows.scene_bgl],
             push_constant_ranges: &[],
         });
 
@@ -741,6 +747,7 @@ impl GpuRenderer {
             ibl,
             pbr,
             material_view: MaterialView::Final,
+            shadows,
             post_bgl,
             post_sampler,
             bright_buf,
@@ -948,6 +955,18 @@ impl GpuRenderer {
             .rebuild(&self.device, &self.queue, self.quality.pbr_start_mip());
     }
 
+    pub fn shadow_mode(&self) -> ShadowMode {
+        self.shadows.mode
+    }
+
+    pub fn set_shadow_mode(&mut self, mode: ShadowMode) {
+        self.shadows.mode = mode;
+    }
+
+    pub fn shadow_status_name(&self) -> &'static str {
+        self.shadows.status_name()
+    }
+
     pub fn set_quality(&mut self, preset: QualityPreset) {
         if self.quality != preset {
             let old_mip = self.quality.pbr_start_mip();
@@ -956,6 +975,7 @@ impl GpuRenderer {
                 self.pbr
                     .rebuild(&self.device, &self.queue, preset.pbr_start_mip());
             }
+            self.shadows.set_quality(&self.device, preset);
             if let Some(c) = &self.config {
                 let (w, h) = (c.width, c.height);
                 self.rebuild_size_targets(w, h);
@@ -1204,8 +1224,60 @@ impl GpuRenderer {
                 label: Some("doom-hdr-encoder"),
             });
 
+        let render_shadows = self.shadows.prepare(
+            &self.queue,
+            eye,
+            fwd,
+            68.0_f32.to_radians(),
+            aspect,
+            0.12,
+            sun_dir,
+            self.material_view == MaterialView::Final,
+        );
+
         let ibl_bg = &self.ibl.biome_groups[biome_index(biome)];
         let depth_view = self.depth_view.as_ref().unwrap();
+        let mut draw_calls: u32 = 0;
+
+        // 0. Cascaded directional sun/moon shadow depth passes (buildings, doors, props, barrels, trees, enemies)
+        if render_shadows {
+            if let Some(shadow_pipe) = self.shadows.pipeline() {
+                for ci in 0..self.shadows.spec.count {
+                    let (layer_view, vp_bg) = self.shadows.cascade_pass_info(ci);
+                    let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("doom-shadow-cascade-pass"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: layer_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        occlusion_query_set: None,
+                        timestamp_writes: None,
+                    });
+                    spass.set_pipeline(shadow_pipe);
+                    spass.set_bind_group(0, vp_bg, &[]);
+
+                    for chunk in self.chunks.values() {
+                        spass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
+                        spass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        spass.draw_indexed(0..chunk.index_count, 0, 0..1);
+                        draw_calls += 1;
+                    }
+                    if !self.dyn_indices.is_empty() {
+                        if let (Some(vb), Some(ib)) = (&self.dyn_vertex_buf, &self.dyn_index_buf) {
+                            spass.set_vertex_buffer(0, vb.slice(..));
+                            spass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                            spass.draw_indexed(0..self.dyn_indices.len() as u32, 0, 0..1);
+                            draw_calls += 1;
+                        }
+                    }
+                }
+            }
+        }
 
         // 1. Render Skybox + 3D World into HDR target (or directly to swapchain fallback)
         let scene_target = if let Some(ht) = &self.hdr_targets {
@@ -1242,13 +1314,12 @@ impl GpuRenderer {
                 timestamp_writes: None,
             });
 
-            let mut draw_calls: u32 = 0;
-
             // Skybox pass (fullscreen triangle at z = 1.0, depth write OFF)
             rpass.set_pipeline(&self.sky_pipeline);
             rpass.set_bind_group(0, &self.globals_bg, &[]);
             rpass.set_bind_group(1, ibl_bg, &[]);
             rpass.set_bind_group(2, &self.pbr.bind_group, &[]);
+            rpass.set_bind_group(3, &self.shadows.scene_bg, &[]);
             rpass.draw(0..3, 0..1);
             draw_calls += 1;
 
@@ -1257,6 +1328,7 @@ impl GpuRenderer {
             rpass.set_bind_group(0, &self.globals_bg, &[]);
             rpass.set_bind_group(1, ibl_bg, &[]);
             rpass.set_bind_group(2, &self.pbr.bind_group, &[]);
+            rpass.set_bind_group(3, &self.shadows.scene_bg, &[]);
 
             for chunk in self.chunks.values() {
                 rpass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));

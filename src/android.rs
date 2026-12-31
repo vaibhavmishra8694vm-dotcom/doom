@@ -16,6 +16,7 @@ use raw_window_handle::{
 
 use crate::game::{Game, InputState};
 use crate::gpu::pbr::{MaterialView, RawTextureSource};
+use crate::gpu::shadows::ShadowMode;
 use crate::gpu::GpuRenderer;
 use crate::types::{ScreenMode, FB_H, FB_W};
 
@@ -705,6 +706,37 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetMaterialView(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeSetShadowMode(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    mode: jint,
+) {
+    jni_guard("nativeSetShadowMode", (), || {
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            if let Some(gpu) = &mut state.gpu {
+                gpu.set_shadow_mode(ShadowMode::from_u8(mode.clamp(0, 2) as u8));
+            }
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetShadowMode(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jint {
+    jni_guard("nativeGetShadowMode", 0, || {
+        let state_opt = lock_state();
+        state_opt
+            .as_ref()
+            .and_then(|s| s.gpu.as_ref())
+            .map(|g| g.shadow_mode() as jint)
+            .unwrap_or(0)
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_example_doom_NativeBridge_nativeTakeLastPanic<'a>(
     env: JNIEnv<'a>,
     _class: JClass<'a>,
@@ -723,7 +755,7 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetHudStats<'a>(
         if let Some(state) = state_opt.as_ref() {
             let p = &state.game.player;
             let biome = state.game.world.biome_at(p.x, p.y).name();
-            let (backend, hdr, q, pbr, mv) = state
+            let (backend, hdr, q, pbr, mv, sh) = state
                 .gpu
                 .as_ref()
                 .map(|g| {
@@ -733,16 +765,18 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetHudStats<'a>(
                         g.quality().short_name(),
                         g.pbr_status_name(),
                         g.material_view().short_name(),
+                        g.shadow_status_name(),
                     )
                 })
-                .unwrap_or(("NO-GPU", "OFF", "MED", "CHK", "FIN"));
+                .unwrap_or(("NO-GPU", "OFF", "MED", "CHK", "FIN", "ERR"));
             format!(
-                "{} {} Q:{} {} MAT:{} | {} | HP:{} AR:{} AM:{} | K:{} PRT:{}",
+                "{} {} Q:{} {} M:{} S:{} | {} | HP:{} AR:{} AM:{} | K:{} PRT:{}",
                 backend,
                 hdr,
                 q,
                 pbr,
                 mv,
+                sh,
                 biome,
                 p.hp.ceil() as i32,
                 p.armor.ceil() as i32,

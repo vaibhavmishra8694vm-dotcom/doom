@@ -64,6 +64,7 @@ object NativeBridge {
     external fun nativeGetMode(): Int
     external fun nativeSetQuality(level: Int)
     external fun nativeGetQuality(): Int
+    external fun nativeParseQuality(raw: String): Int
     external fun nativeGetDrawCalls(): Int
     external fun nativeUsesAstc(): Boolean
     external fun nativeUploadPbrAstc(mat: Int, slot: Int, data: ByteArray)

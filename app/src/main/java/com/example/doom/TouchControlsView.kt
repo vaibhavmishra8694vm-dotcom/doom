@@ -23,7 +23,7 @@ class TouchControlsView(
 ) : View(context) {
 
     private enum class BtnId {
-        FIRE, JUMP, DASH, SPRINT, W1, W2, W3, W4, MAP, PAUSE, START_RESTART, RESUME, SFX, QUALITY, PERF, MAT_VIEW, SHADOW, TEST_CRASH
+        FIRE, JUMP, DASH, SPRINT, W1, W2, W3, W4, MAP, PAUSE, START_RESTART, RESUME, SFX, QUALITY, PERF, MAT_VIEW, SHADOW, FPS_CAP, TEST_CRASH
     }
 
     private data class TouchBtn(
@@ -51,6 +51,7 @@ class TouchControlsView(
         TouchBtn(BtnId.PERF, "PERF"),
         TouchBtn(BtnId.MAT_VIEW, "M:FIN"),
         TouchBtn(BtnId.SHADOW, "S:ON"),
+        TouchBtn(BtnId.FPS_CAP, "60F"),
         TouchBtn(BtnId.START_RESTART, "START"),
         TouchBtn(BtnId.RESUME, "PLAY")
     ).apply {
@@ -60,17 +61,27 @@ class TouchControlsView(
     }
 
     var onPerfToggled: ((Boolean) -> Unit)? = null
+    var onQualityChanged: ((Int) -> Unit)? = null
+    var onFpsCapToggled: ((Boolean) -> Unit)? = null
 
     private var mode: Int = NativeBridge.MODE_TITLE
     private var selectedWeapon: Int = 1
     private var sprintToggled: Boolean = false
     private var qualityLevel: Int = 1 // 0=LOW, 1=MED, 2=HIGH
+    private var fpsCap30: Boolean = false
     private var materialView: Int = 0 // 0=FIN, 1=CLR, 2=NRM, 3=RGH, 4=AO
     private var shadowMode: Int = 0 // 0=ON, 1=CSC, 2=OFF
     private var perfEnabled: Boolean = false
     private var perfLine1: String = "-- FPS  AVG --  MAX --"
     private var perfLine2: String = "MEM -- MB  DRAWS --"
     private var hudText: String = "DOOM 3D (HDR)"
+
+    fun setInitialSettings(quality: Int, cap30: Boolean) {
+        qualityLevel = quality.coerceIn(0, 2)
+        fpsCap30 = cap30
+        btn(BtnId.FPS_CAP).activeHighlight = cap30
+        invalidate()
+    }
 
     fun setHudText(text: String) {
         if (hudText != text) {
@@ -216,8 +227,9 @@ class TouchControlsView(
         btn(BtnId.PERF).rect.set(m + (utilW + gap) * 2, topY + 42f * density, m + utilW * 3 + gap * 2, topY + 42f * density + utilH)
         btn(BtnId.MAT_VIEW).rect.set(m + (utilW + gap) * 3, topY + 42f * density, m + utilW * 4 + gap * 3, topY + 42f * density + utilH)
         btn(BtnId.SHADOW).rect.set(m + (utilW + gap) * 4, topY + 42f * density, m + utilW * 5 + gap * 4, topY + 42f * density + utilH)
+        btn(BtnId.FPS_CAP).rect.set(m + (utilW + gap) * 5, topY + 42f * density, m + utilW * 6 + gap * 5, topY + 42f * density + utilH)
         if (BuildConfig.DEBUG) {
-            btn(BtnId.TEST_CRASH).rect.set(m + (utilW + gap) * 5, topY + 42f * density, m + utilW * 6 + gap * 5, topY + 42f * density + utilH)
+            btn(BtnId.TEST_CRASH).rect.set(m + (utilW + gap) * 6, topY + 42f * density, m + utilW * 7 + gap * 6, topY + 42f * density + utilH)
         }
         btn(BtnId.MAP).rect.set(wf - m - utilW * 2 - gap - 68f * density, topY, wf - m - utilW - gap - 68f * density, topY + utilH)
         btn(BtnId.PAUSE).rect.set(wf - m - utilW - 68f * density, topY, wf - m - 68f * density, topY + utilH)
@@ -248,10 +260,10 @@ class TouchControlsView(
     }
 
     private fun isVisible(id: BtnId): Boolean = when (mode) {
-        NativeBridge.MODE_TITLE -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
-        NativeBridge.MODE_GAME_OVER -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
-        NativeBridge.MODE_PAUSED -> id == BtnId.RESUME || id == BtnId.START_RESTART || id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
-        NativeBridge.MODE_WORLD_MAP -> id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH) || id == BtnId.START_RESTART
+        NativeBridge.MODE_TITLE -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
+        NativeBridge.MODE_GAME_OVER -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
+        NativeBridge.MODE_PAUSED -> id == BtnId.RESUME || id == BtnId.START_RESTART || id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
+        NativeBridge.MODE_WORLD_MAP -> id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH) || id == BtnId.START_RESTART
         else -> id != BtnId.RESUME
     }
 
@@ -267,6 +279,7 @@ class TouchControlsView(
             2 -> "Q:HIGH"
             else -> "Q:MED"
         }
+        BtnId.FPS_CAP -> if (fpsCap30) "30F" else "60F"
         BtnId.MAT_VIEW -> when (materialView) {
             1 -> "M:CLR"
             2 -> "M:NRM"
@@ -424,7 +437,13 @@ class TouchControlsView(
             BtnId.QUALITY -> {
                 qualityLevel = (qualityLevel + 1) % 3
                 NativeBridge.nativeSetQuality(qualityLevel)
+                onQualityChanged?.invoke(qualityLevel)
                 hudText = NativeBridge.nativeGetHudStats()
+            }
+            BtnId.FPS_CAP -> {
+                fpsCap30 = !fpsCap30
+                btn(BtnId.FPS_CAP).activeHighlight = fpsCap30
+                onFpsCapToggled?.invoke(fpsCap30)
             }
             BtnId.PERF -> {
                 perfEnabled = !perfEnabled

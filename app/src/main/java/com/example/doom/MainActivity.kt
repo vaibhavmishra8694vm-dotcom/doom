@@ -28,11 +28,18 @@ class MainActivity : AppCompatActivity() {
         // Initialize Rust engine once per fresh process (handles process-death restore safely)
         NativeBridge.ensureInit(System.currentTimeMillis())
 
+        val savedQuality = SettingsStore.loadQuality(this)
+        val savedFpsCap30 = SettingsStore.loadFpsCap30(this)
+
         audio = DoomAudio(this)
-        controlsView = TouchControlsView(this, audio)
+        controlsView = TouchControlsView(this, audio).apply {
+            setInitialSettings(savedQuality, savedFpsCap30)
+        }
         gameView = DoomGameView(
             this,
             audio,
+            initialQuality = savedQuality,
+            initialFpsCap30 = savedFpsCap30,
             onModeChanged = { mode -> controlsView.setGameMode(mode) },
             onHudUpdate = { stats -> controlsView.setHudText(stats) },
             onPerfUpdate = { fps, avgMs, worstMs, javaMb, nativeMb, drawCalls ->
@@ -54,6 +61,14 @@ class MainActivity : AppCompatActivity() {
         )
         controlsView.onPerfToggled = { enabled ->
             gameView.setPerfOverlayEnabled(enabled)
+        }
+        controlsView.onQualityChanged = { level ->
+            SettingsStore.saveQuality(this, level)
+            gameView.setCurrentQuality(level)
+        }
+        controlsView.onFpsCapToggled = { cap30 ->
+            SettingsStore.saveFpsCap30(this, cap30)
+            gameView.setFpsCap30(cap30)
         }
 
         val root = FrameLayout(this).apply {

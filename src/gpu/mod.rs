@@ -29,6 +29,25 @@ use mesh::{build_chunk_mesh, build_dynamic_mesh, Vertex};
 use pbr::{MaterialTextureSet, MaterialView, RawTextureSource};
 use shadows::{ShadowMode, ShadowSystem};
 
+/// Single source of truth for every per-quality-preset rendering parameter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QualitySpec {
+    pub render_scale: f32,
+    pub shadow_cascades: usize,
+    pub shadow_resolution: u32,
+    pub shadow_far_splits: [f32; 3],
+    /// Starting mip level uploaded for PBR arrays (`0` = 512x512, `1` = 256x256).
+    pub pbr_start_mip: usize,
+    pub bloom_enabled: bool,
+    pub bloom_divisor: u32,
+    pub bloom_strength: f32,
+    pub draw_distance: f32,
+    pub fog_start: f32,
+    pub fog_end: f32,
+    /// Maximum dynamic point lights evaluated (e.g. muzzle flash).
+    pub max_dynamic_lights: u32,
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QualityPreset {
@@ -38,11 +57,31 @@ pub enum QualityPreset {
 }
 
 impl QualityPreset {
+    pub const DEFAULT: QualityPreset = QualityPreset::Medium;
+
     pub fn from_u8(v: u8) -> Self {
         match v {
             0 => QualityPreset::Low,
             2 => QualityPreset::High,
             _ => QualityPreset::Medium,
+        }
+    }
+
+    /// Parses a persisted preference string safely; any corrupt or unknown value falls back to `Medium`.
+    pub fn parse_saved(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "low" => QualityPreset::Low,
+            "1" | "med" | "medium" => QualityPreset::Medium,
+            "2" | "high" => QualityPreset::High,
+            _ => QualityPreset::DEFAULT,
+        }
+    }
+
+    pub fn as_saved_str(self) -> &'static str {
+        match self {
+            QualityPreset::Low => "low",
+            QualityPreset::Medium => "medium",
+            QualityPreset::High => "high",
         }
     }
 
@@ -62,32 +101,117 @@ impl QualityPreset {
         }
     }
 
+    /// Single source of truth for all preset tuning values.
+    pub const fn spec(self) -> QualitySpec {
+        match self {
+            QualityPreset::Low => QualitySpec {
+                render_scale: 0.65,
+                shadow_cascades: 1,
+                shadow_resolution: 512,
+                shadow_far_splits: [22.0, 22.0, 22.0],
+                pbr_start_mip: 1, // 256x256
+                bloom_enabled: false,
+                bloom_divisor: 4,
+                bloom_strength: 0.0,
+                draw_distance: 38.0,
+                fog_start: 9.0,
+                fog_end: 32.0,
+                max_dynamic_lights: 0,
+            },
+            QualityPreset::Medium => QualitySpec {
+                render_scale: 0.85,
+                shadow_cascades: 2,
+                shadow_resolution: 1024,
+                shadow_far_splits: [14.0, 38.0, 38.0],
+                pbr_start_mip: 0, // 512x512
+                bloom_enabled: true,
+                bloom_divisor: 4,
+                bloom_strength: 0.24,
+                draw_distance: 56.0,
+                fog_start: 14.0,
+                fog_end: 44.0,
+                max_dynamic_lights: 1,
+            },
+            QualityPreset::High => QualitySpec {
+                render_scale: 1.00,
+                shadow_cascades: 3,
+                shadow_resolution: 2048,
+                shadow_far_splits: [9.0, 24.0, 52.0],
+                pbr_start_mip: 0, // 512x512
+                bloom_enabled: true,
+                bloom_divisor: 2,
+                bloom_strength: 0.34,
+                draw_distance: 76.0,
+                fog_start: 18.0,
+                fog_end: 60.0,
+                max_dynamic_lights: 2,
+            },
+        }
+    }
+
+    pub fn render_scale(self) -> f32 {
+        self.spec().render_scale
+    }
+
     pub fn bloom_enabled(self) -> bool {
-        !matches!(self, QualityPreset::Low)
+        self.spec().bloom_enabled
     }
 
     pub fn bloom_divisor(self) -> u32 {
-        match self {
-            QualityPreset::High => 2,
-            _ => 4,
-        }
+        self.spec().bloom_divisor
     }
 
     pub fn bloom_strength(self) -> f32 {
-        match self {
-            QualityPreset::Low => 0.0,
-            QualityPreset::Medium => 0.24,
-            QualityPreset::High => 0.34,
-        }
+        self.spec().bloom_strength
     }
 
     /// Low quality uploads from mip 1 (`256x256`); Medium/High upload full `512x512`.
     pub fn pbr_start_mip(self) -> usize {
-        match self {
-            QualityPreset::Low => 1,
-            _ => 0,
-        }
+        self.spec().pbr_start_mip
     }
+
+    pub fn draw_distance(self) -> f32 {
+        self.spec().draw_distance
+    }
+
+    pub fn fog_start(self) -> f32 {
+        self.spec().fog_start
+    }
+
+    pub fn fog_end(self) -> f32 {
+        self.spec().fog_end
+    }
+
+    pub fn max_dynamic_lights(self) -> u32 {
+        self.spec().max_dynamic_lights
+    }
+}
+
+/// Parses a persisted FPS cap flag; defaults safely to `false` (uncapped/60 FPS target) for corrupt values.
+pub fn parse_fps_cap(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "30" | "true" | "1")
+}
+
+/// Computes the scaled 3D scene render target dimensions, always clamped to at least 1x1.
+pub fn scene_dimensions_for_scale(swap_w: u32, swap_h: u32, scale: f32) -> (u32, u32) {
+    let s = scale.clamp(0.25, 1.0);
+    let w = ((swap_w.max(1) as f32) * s).round().max(1.0) as u32;
+    let h = ((swap_h.max(1) as f32) * s).round().max(1.0) as u32;
+    (w, h)
+}
+
+/// Returns true if any point of chunk `(cx, cy)` lies within `max_dist` of `(cam_x, cam_z)`.
+pub fn chunk_within_draw_distance(cx: i32, cy: i32, cam_x: f32, cam_z: f32, max_dist: f32) -> bool {
+    let cs = crate::world::CHUNK_SIZE as f32;
+    let min_x = (cx as f32) * cs;
+    let min_z = (cy as f32) * cs;
+    let max_x = min_x + cs;
+    let max_z = min_z + cs;
+    let near_x = cam_x.clamp(min_x, max_x);
+    let near_z = cam_z.clamp(min_z, max_z);
+    let dx = near_x - cam_x;
+    let dz = near_z - cam_z;
+    dx * dx + dz * dz <= max_dist * max_dist
 }
 
 #[repr(C)]
@@ -122,10 +246,27 @@ struct GpuChunk {
     index_count: u32,
 }
 
+struct DepthTarget {
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+impl Drop for DepthTarget {
+    fn drop(&mut self) {
+        self.tex.destroy();
+    }
+}
+
 struct HdrTargets {
+    hdr_tex: wgpu::Texture,
     hdr_view: wgpu::TextureView,
+    bloom_a_tex: wgpu::Texture,
     bloom_a_view: wgpu::TextureView,
+    bloom_b_tex: wgpu::Texture,
     bloom_b_view: wgpu::TextureView,
+    black_tex: wgpu::Texture,
+    scene_w: u32,
+    scene_h: u32,
     bloom_w: u32,
     bloom_h: u32,
     bright_bg: wgpu::BindGroup,
@@ -135,7 +276,16 @@ struct HdrTargets {
     tonemap_nobloom_bg: wgpu::BindGroup,
 }
 
-fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+impl Drop for HdrTargets {
+    fn drop(&mut self) {
+        self.hdr_tex.destroy();
+        self.bloom_a_tex.destroy();
+        self.bloom_b_tex.destroy();
+        self.black_tex.destroy();
+    }
+}
+
+fn create_depth_target(device: &wgpu::Device, width: u32, height: u32) -> DepthTarget {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("doom-depth"),
         size: wgpu::Extent3d {
@@ -150,7 +300,8 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
-    tex.create_view(&wgpu::TextureViewDescriptor::default())
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    DepthTarget { tex, view }
 }
 
 fn create_color_target(
@@ -159,7 +310,7 @@ fn create_color_target(
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
-) -> wgpu::TextureView {
+) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -174,7 +325,8 @@ fn create_color_target(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
-    tex.create_view(&wgpu::TextureViewDescriptor::default())
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
 }
 
 pub struct GpuRenderer {
@@ -184,11 +336,12 @@ pub struct GpuRenderer {
     queue: wgpu::Queue,
     surface: Option<wgpu::Surface<'static>>,
     config: Option<wgpu::SurfaceConfiguration>,
-    depth_view: Option<wgpu::TextureView>,
+    depth_target: Option<DepthTarget>,
     hdr_enabled: bool,
     hdr_format: wgpu::TextureFormat,
     hdr_filterable: bool,
     quality: QualityPreset,
+    scene_size: (u32, u32),
     hdr_targets: Option<HdrTargets>,
     scene_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
@@ -419,7 +572,13 @@ impl GpuRenderer {
             hdr_enabled, hdr_filterable
         );
 
-        let depth_view = create_depth_view(&device, config.width, config.height);
+        let quality = QualityPreset::DEFAULT;
+        let scene_size = if hdr_enabled {
+            scene_dimensions_for_scale(config.width, config.height, quality.render_scale())
+        } else {
+            (config.width.max(1), config.height.max(1))
+        };
+        let depth_target = create_depth_target(&device, scene_size.0, scene_size.1);
 
         // Build per-biome IBL cubemaps + universal BRDF LUT
         let ibl = IblSet::generate(&device, &queue, hdr_enabled, hdr_filterable);
@@ -430,19 +589,19 @@ impl GpuRenderer {
             &device,
             &queue,
             using_astc,
-            QualityPreset::Medium.pbr_start_mip(),
+            quality.pbr_start_mip(),
         );
         #[cfg(not(target_os = "android"))]
         {
             let dir = std::path::Path::new("app/src/main/assets/pbr");
             if dir.is_dir() {
                 pbr.load_from_disk(dir);
-                pbr.rebuild(&device, &queue, QualityPreset::Medium.pbr_start_mip());
+                pbr.rebuild(&device, &queue, quality.pbr_start_mip());
             }
         }
 
         // Build Cascaded Shadow Maps (safely disables & logs if GPU cannot allocate)
-        let shadows = ShadowSystem::new(&adapter, &device, QualityPreset::Medium);
+        let shadows = ShadowSystem::new(&adapter, &device, quality);
 
         // Globals uniform
         let init_globals = GlobalsUniform {
@@ -452,7 +611,7 @@ impl GpuRenderer {
             sun_dir: [0.58, 0.44, -0.68, 0.0],
             sun_color: [4.2, 2.2, 1.1, 1.0],
             fog_color: [0.1, 0.05, 0.05, 1.0],
-            fog_params: [14.0, 44.0, 0.0, 0.0],
+            fog_params: [quality.fog_start(), quality.fog_end(), 0.0, 0.0],
             muzzle_light: [0.0; 4],
             muzzle_color: [1.0, 0.6, 0.2, 1.0],
         };
@@ -707,7 +866,6 @@ impl GpuRenderer {
         let blur_v_buf = mk_post_buf("doom-post-blur-v-u");
         let tonemap_buf = mk_post_buf("doom-post-tonemap-u");
 
-        let quality = QualityPreset::Medium;
         let hdr_targets = if hdr_enabled {
             Some(Self::build_hdr_targets(
                 &device,
@@ -719,8 +877,8 @@ impl GpuRenderer {
                 &blur_v_buf,
                 &tonemap_buf,
                 hdr_format,
-                config.width,
-                config.height,
+                scene_size.0,
+                scene_size.1,
                 quality,
             ))
         } else {
@@ -734,11 +892,12 @@ impl GpuRenderer {
             queue,
             surface: Some(surface),
             config: Some(config),
-            depth_view: Some(depth_view),
+            depth_target: Some(depth_target),
             hdr_enabled,
             hdr_format,
             hdr_filterable,
             quality,
+            scene_size,
             hdr_targets,
             scene_pipeline,
             sky_pipeline,
@@ -781,17 +940,17 @@ impl GpuRenderer {
         blur_v_buf: &wgpu::Buffer,
         tonemap_buf: &wgpu::Buffer,
         hdr_format: wgpu::TextureFormat,
-        width: u32,
-        height: u32,
+        scene_w: u32,
+        scene_h: u32,
         quality: QualityPreset,
     ) -> HdrTargets {
         let div = quality.bloom_divisor();
-        let bloom_w = (width / div).max(1);
-        let bloom_h = (height / div).max(1);
+        let bloom_w = (scene_w / div).max(1);
+        let bloom_h = (scene_h / div).max(1);
 
-        let hdr_view = create_color_target(device, "doom-hdr-scene", width, height, hdr_format);
-        let bloom_a_view = create_color_target(device, "doom-bloom-a", bloom_w, bloom_h, hdr_format);
-        let bloom_b_view = create_color_target(device, "doom-bloom-b", bloom_w, bloom_h, hdr_format);
+        let (hdr_tex, hdr_view) = create_color_target(device, "doom-hdr-scene", scene_w, scene_h, hdr_format);
+        let (bloom_a_tex, bloom_a_view) = create_color_target(device, "doom-bloom-a", bloom_w, bloom_h, hdr_format);
+        let (bloom_b_tex, bloom_b_view) = create_color_target(device, "doom-bloom-b", bloom_w, bloom_h, hdr_format);
 
         // 1x1 black dummy texture for Low quality (avoids NaN or uninitialized reads)
         let black_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -862,9 +1021,15 @@ impl GpuRenderer {
         let tonemap_nobloom_bg = mk_bg("doom-tonemap-nobloom-bg", tonemap_buf, &hdr_view, &black_view);
 
         HdrTargets {
+            hdr_tex,
             hdr_view,
+            bloom_a_tex,
             bloom_a_view,
+            bloom_b_tex,
             bloom_b_view,
+            black_tex,
+            scene_w,
+            scene_h,
             bloom_w,
             bloom_h,
             bright_bg,
@@ -875,8 +1040,20 @@ impl GpuRenderer {
         }
     }
 
-    fn rebuild_size_targets(&mut self, width: u32, height: u32) {
-        self.depth_view = Some(create_depth_view(&self.device, width, height));
+    fn rebuild_size_targets(&mut self, swap_width: u32, swap_height: u32) {
+        // Explicitly drop old targets first so their Drop impl calls Texture::destroy()
+        // before allocating new buffers (prevents peak VRAM doubling across preset switches).
+        self.hdr_targets = None;
+        self.depth_target = None;
+        self.device.poll(wgpu::Maintain::Poll);
+
+        let scene_size = if self.hdr_enabled {
+            scene_dimensions_for_scale(swap_width, swap_height, self.quality.render_scale())
+        } else {
+            (swap_width.max(1), swap_height.max(1))
+        };
+        self.scene_size = scene_size;
+        self.depth_target = Some(create_depth_target(&self.device, scene_size.0, scene_size.1));
         if self.hdr_enabled {
             self.hdr_targets = Some(Self::build_hdr_targets(
                 &self.device,
@@ -888,8 +1065,8 @@ impl GpuRenderer {
                 &self.blur_v_buf,
                 &self.tonemap_buf,
                 self.hdr_format,
-                width,
-                height,
+                scene_size.0,
+                scene_size.1,
                 self.quality,
             ));
         }
@@ -980,6 +1157,7 @@ impl GpuRenderer {
                 let (w, h) = (c.width, c.height);
                 self.rebuild_size_targets(w, h);
             }
+            self.device.poll(wgpu::Maintain::Poll);
         }
     }
 
@@ -1031,8 +1209,9 @@ impl GpuRenderer {
 
     pub fn detach_surface(&mut self) {
         self.hdr_targets = None;
-        self.depth_view = None;
+        self.depth_target = None;
         self.surface = None;
+        self.device.poll(wgpu::Maintain::Poll);
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1116,7 +1295,7 @@ impl GpuRenderer {
     }
 
     pub fn render_frame(&mut self, game: &Game) {
-        if self.surface.is_none() || self.config.is_none() || self.depth_view.is_none() {
+        if self.surface.is_none() || self.config.is_none() || self.depth_target.is_none() {
             return;
         }
         self.sync_chunks(game);
@@ -1129,6 +1308,9 @@ impl GpuRenderer {
         if width == 0 || height == 0 {
             return;
         }
+
+        let spec = self.quality.spec();
+        let (scene_w, scene_h) = self.scene_size;
 
         let (cam_x, cam_z, yaw, pitch, eye_y) = if game.screen_mode == ScreenMode::Title {
             let sway = (game.time * 0.28).sin() * 0.34;
@@ -1156,7 +1338,7 @@ impl GpuRenderer {
         let eye = Vec3::new(cam_x, eye_y, cam_z);
         let view = Mat4::look_to_rh(eye, fwd, Vec3::new(0.0, 1.0, 0.0));
         let aspect = (width as f32) / (height as f32);
-        let proj = Mat4::perspective_rh_zo(68.0_f32.to_radians(), aspect, 0.12, 72.0);
+        let proj = Mat4::perspective_rh_zo(68.0_f32.to_radians(), aspect, 0.12, spec.draw_distance);
         let vp = proj.mul(view);
         let inv_vp = vp.inverse();
 
@@ -1165,8 +1347,8 @@ impl GpuRenderer {
         let sun_dir = biome_sun_dir(biome);
         let sun_col = biome_sun_color(biome);
 
-        // Dynamic HDR muzzle flash point light
-        let muzzle_intensity = if game.screen_mode == ScreenMode::Playing {
+        // Dynamic HDR muzzle flash point light gated by preset light budget
+        let muzzle_intensity = if spec.max_dynamic_lights > 0 && game.screen_mode == ScreenMode::Playing {
             game.player.muzzle_flash * 1.8
         } else {
             0.0
@@ -1183,7 +1365,7 @@ impl GpuRenderer {
             sun_dir: [sun_dir[0], sun_dir[1], sun_dir[2], 0.0],
             sun_color: [sun_col[0], sun_col[1], sun_col[2], 1.0],
             fog_color: [fog_lin[0], fog_lin[1], fog_lin[2], 1.0],
-            fog_params: [14.0, 44.0, self.material_view as u8 as f32, 0.0],
+            fog_params: [spec.fog_start, spec.fog_end, self.material_view as u8 as f32, 0.0],
             muzzle_light: [
                 eye.x + fwd.x * 0.65,
                 eye.y - 0.12,
@@ -1236,7 +1418,8 @@ impl GpuRenderer {
         );
 
         let ibl_bg = &self.ibl.biome_groups[biome_index(biome)];
-        let depth_view = self.depth_view.as_ref().unwrap();
+        let depth_view = &self.depth_target.as_ref().unwrap().view;
+        let cull_dist = spec.draw_distance + 8.0;
         let mut draw_calls: u32 = 0;
 
         // 0. Cascaded directional sun/moon shadow depth passes (buildings, doors, props, barrels, trees, enemies)
@@ -1261,7 +1444,10 @@ impl GpuRenderer {
                     spass.set_pipeline(shadow_pipe);
                     spass.set_bind_group(0, vp_bg, &[]);
 
-                    for chunk in self.chunks.values() {
+                    for (&(cx, cy), chunk) in &self.chunks {
+                        if !chunk_within_draw_distance(cx, cy, cam_x, cam_z, cull_dist) {
+                            continue;
+                        }
                         spass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
                         spass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                         spass.draw_indexed(0..chunk.index_count, 0, 0..1);
@@ -1279,7 +1465,7 @@ impl GpuRenderer {
             }
         }
 
-        // 1. Render Skybox + 3D World into HDR target (or directly to swapchain fallback)
+        // 1. Render Skybox + 3D World into scaled HDR target (or directly to swapchain fallback)
         let scene_target = if let Some(ht) = &self.hdr_targets {
             &ht.hdr_view
         } else {
@@ -1330,7 +1516,10 @@ impl GpuRenderer {
             rpass.set_bind_group(2, &self.pbr.bind_group, &[]);
             rpass.set_bind_group(3, &self.shadows.scene_bg, &[]);
 
-            for chunk in self.chunks.values() {
+            for (&(cx, cy), chunk) in &self.chunks {
+                if !chunk_within_draw_distance(cx, cy, cam_x, cam_z, cull_dist) {
+                    continue;
+                }
                 rpass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
                 rpass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                 rpass.draw_indexed(0..chunk.index_count, 0, 0..1);
@@ -1349,15 +1538,17 @@ impl GpuRenderer {
             self.last_draw_calls = draw_calls;
         }
 
-        // 2. Bloom (Medium/High) + Exposure + ACES Tone Mapping -> Swapchain
+        // 2. Bloom (Medium/High) + Exposure + ACES Tone Mapping -> native-res Swapchain
+        //    (bilinearly upscales the scaled HDR scene; Android HUD overlays at native resolution)
         if let Some(ht) = &self.hdr_targets {
             let exposure = biome_exposure(biome);
-            let use_bloom = self.quality.bloom_enabled();
-            let bloom_strength = self.quality.bloom_strength();
+            let use_bloom = spec.bloom_enabled;
+            let bloom_strength = spec.bloom_strength;
+            let scene_texel = [1.0 / ht.scene_w.max(scene_w).max(1) as f32, 1.0 / ht.scene_h.max(scene_h).max(1) as f32];
 
             if use_bloom {
                 let bright_u = PostParamsUniform {
-                    texel_size: [1.0 / width as f32, 1.0 / height as f32],
+                    texel_size: scene_texel,
                     exposure,
                     bloom_strength,
                     threshold: 1.05,
@@ -1450,7 +1641,7 @@ impl GpuRenderer {
             }
 
             let tm_u = PostParamsUniform {
-                texel_size: [1.0 / width as f32, 1.0 / height as f32],
+                texel_size: scene_texel,
                 exposure,
                 bloom_strength,
                 threshold: 1.05,
@@ -1461,7 +1652,7 @@ impl GpuRenderer {
             self.queue
                 .write_buffer(&self.tonemap_buf, 0, bytemuck::bytes_of(&tm_u));
 
-            // Composite bloom + ACES filmic tone map -> swapchain (HUD drawn AFTER this!)
+            // Composite bloom + ACES filmic tone map -> native-resolution swapchain (HUD drawn AFTER this!)
             let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("doom-aces-tonemap-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1492,5 +1683,114 @@ impl GpuRenderer {
 
         self.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_specs_are_consistent_and_ordered() {
+        let low = QualityPreset::Low.spec();
+        let med = QualityPreset::Medium.spec();
+        let high = QualityPreset::High.spec();
+
+        // Default must be Medium
+        assert_eq!(QualityPreset::DEFAULT, QualityPreset::Medium);
+
+        // Render scale strictly increases
+        assert!(low.render_scale < med.render_scale && med.render_scale < high.render_scale);
+        assert!(low.render_scale > 0.0 && high.render_scale <= 1.0);
+
+        // Shadow cascades and resolution strictly increase
+        assert!(low.shadow_cascades < med.shadow_cascades && med.shadow_cascades < high.shadow_cascades);
+        assert!(low.shadow_resolution < med.shadow_resolution && med.shadow_resolution < high.shadow_resolution);
+        assert_eq!((low.shadow_cascades, low.shadow_resolution), (1, 512));
+        assert_eq!((med.shadow_cascades, med.shadow_resolution), (2, 1024));
+        assert_eq!((high.shadow_cascades, high.shadow_resolution), (3, 2048));
+
+        // Texture mip: Low skips mip 0 (256x256), Med/High upload mip 0 (512x512)
+        assert_eq!(low.pbr_start_mip, 1);
+        assert_eq!(med.pbr_start_mip, 0);
+        assert_eq!(high.pbr_start_mip, 0);
+
+        // Bloom off on Low, increasing on Med/High
+        assert!(!low.bloom_enabled && low.bloom_strength == 0.0);
+        assert!(med.bloom_enabled && high.bloom_enabled);
+        assert!(med.bloom_strength < high.bloom_strength);
+        assert!(med.bloom_divisor >= high.bloom_divisor);
+
+        // Draw distance and fog strictly expand with valid start < end < draw_distance
+        assert!(low.draw_distance < med.draw_distance && med.draw_distance < high.draw_distance);
+        assert!(low.fog_start < med.fog_start && med.fog_start < high.fog_start);
+        assert!(low.fog_end < med.fog_end && med.fog_end < high.fog_end);
+        for spec in [low, med, high] {
+            assert!(spec.fog_start > 0.0 && spec.fog_start < spec.fog_end);
+            assert!(spec.fog_end < spec.draw_distance);
+        }
+
+        // Dynamic light budget strictly increases
+        assert!(low.max_dynamic_lights < med.max_dynamic_lights && med.max_dynamic_lights < high.max_dynamic_lights);
+    }
+
+    #[test]
+    fn parse_saved_handles_valid_and_corrupt_values() {
+        assert_eq!(QualityPreset::parse_saved("low"), QualityPreset::Low);
+        assert_eq!(QualityPreset::parse_saved(" LOW "), QualityPreset::Low);
+        assert_eq!(QualityPreset::parse_saved("0"), QualityPreset::Low);
+
+        assert_eq!(QualityPreset::parse_saved("medium"), QualityPreset::Medium);
+        assert_eq!(QualityPreset::parse_saved("Med"), QualityPreset::Medium);
+        assert_eq!(QualityPreset::parse_saved("1"), QualityPreset::Medium);
+
+        assert_eq!(QualityPreset::parse_saved("high"), QualityPreset::High);
+        assert_eq!(QualityPreset::parse_saved("  HIGH\n"), QualityPreset::High);
+        assert_eq!(QualityPreset::parse_saved("2"), QualityPreset::High);
+
+        // Corrupt, empty, out-of-range, or unexpected saved strings fall back safely to Medium
+        for corrupt in ["", "   ", "-1", "3", "999", "ultra", "null", "true", "\0\x01", "NaN", "low;drop"] {
+            assert_eq!(
+                QualityPreset::parse_saved(corrupt),
+                QualityPreset::Medium,
+                "corrupt input {corrupt:?} should fall back to Medium"
+            );
+        }
+
+        // Round-trip saved strings
+        for preset in [QualityPreset::Low, QualityPreset::Medium, QualityPreset::High] {
+            assert_eq!(QualityPreset::parse_saved(preset.as_saved_str()), preset);
+        }
+    }
+
+    #[test]
+    fn parse_fps_cap_handles_valid_and_corrupt_values() {
+        assert!(parse_fps_cap("30"));
+        assert!(parse_fps_cap("true"));
+        assert!(parse_fps_cap(" 1 "));
+        assert!(!parse_fps_cap("60"));
+        assert!(!parse_fps_cap("false"));
+        assert!(!parse_fps_cap("0"));
+        assert!(!parse_fps_cap(""));
+        assert!(!parse_fps_cap("garbage"));
+        assert!(!parse_fps_cap("120"));
+    }
+
+    #[test]
+    fn scene_dimensions_scale_and_clamp_safely() {
+        assert_eq!(scene_dimensions_for_scale(2400, 1080, 0.65), (1560, 702));
+        assert_eq!(scene_dimensions_for_scale(2400, 1080, 0.85), (2040, 918));
+        assert_eq!(scene_dimensions_for_scale(2400, 1080, 1.00), (2400, 1080));
+        assert_eq!(scene_dimensions_for_scale(0, 0, 0.65), (1, 1));
+        assert_eq!(scene_dimensions_for_scale(100, 100, 0.0), (25, 25));
+        assert_eq!(scene_dimensions_for_scale(100, 100, 2.0), (100, 100));
+    }
+
+    #[test]
+    fn chunk_culling_respects_draw_distance() {
+        assert!(chunk_within_draw_distance(0, 0, 8.0, 8.0, 38.0));
+        assert!(chunk_within_draw_distance(2, 0, 8.0, 8.0, 38.0));
+        assert!(!chunk_within_draw_distance(5, 0, 8.0, 8.0, 38.0));
+        assert!(chunk_within_draw_distance(5, 0, 8.0, 8.0, 76.0));
     }
 }

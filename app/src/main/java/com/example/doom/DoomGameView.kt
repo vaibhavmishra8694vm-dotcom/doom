@@ -13,6 +13,8 @@ import android.view.SurfaceView
 class DoomGameView(
     context: Context,
     private val audio: DoomAudio,
+    initialQuality: Int = 1,
+    initialFpsCap30: Boolean = false,
     private val onModeChanged: (Int) -> Unit,
     private val onHudUpdate: (String) -> Unit,
     private val onPerfUpdate: (fps: Int, avgMs: Float, worstMs: Float, javaMb: Int, nativeMb: Int, drawCalls: Int) -> Unit,
@@ -27,6 +29,10 @@ class DoomGameView(
     private var lastMode = -1
     @Volatile
     private var perfOverlayEnabled = false
+    @Volatile
+    private var currentQuality = initialQuality.coerceIn(0, 2)
+    @Volatile
+    private var fpsCap30 = initialFpsCap30
     private var renderThread: Thread? = null
     private var hudTick = 0
 
@@ -38,6 +44,14 @@ class DoomGameView(
 
     fun setPerfOverlayEnabled(enabled: Boolean) {
         perfOverlayEnabled = enabled
+    }
+
+    fun setCurrentQuality(level: Int) {
+        currentQuality = level.coerceIn(0, 2)
+    }
+
+    fun setFpsCap30(enabled: Boolean) {
+        fpsCap30 = enabled
     }
 
     fun startLoop() {
@@ -73,9 +87,9 @@ class DoomGameView(
         var perfFrames = 0
         var frameSumNs = 0L
         var frameWorstNs = 0L
-        val targetFrameNs = 16_666_667L // ~60 FPS target
 
         while (running) {
+            val targetFrameNs = if (fpsCap30) 33_333_333L else 16_666_667L
             val now = System.nanoTime()
             val dt = ((now - lastNs) / 1_000_000_000.0f).coerceIn(0.001f, 0.05f)
             lastNs = now
@@ -165,6 +179,7 @@ class DoomGameView(
         Log.i("DOOM-WGPU", "attachSurface($w x $h) -> $status")
         surfaceReady = !status.startsWith("ERR:")
         if (surfaceReady) {
+            NativeBridge.nativeSetQuality(currentQuality)
             PbrTextureLoader.loadAll(context)
         }
         val stats = NativeBridge.nativeGetHudStats()
@@ -181,6 +196,7 @@ class DoomGameView(
                 Log.i("DOOM-WGPU", "surfaceChanged attach($width x $height) -> $status")
                 surfaceReady = !status.startsWith("ERR:")
                 if (surfaceReady) {
+                    NativeBridge.nativeSetQuality(currentQuality)
                     PbrTextureLoader.loadAll(context)
                 }
             } else {

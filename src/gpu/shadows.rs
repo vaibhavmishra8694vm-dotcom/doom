@@ -61,22 +61,11 @@ pub struct CascadeSpec {
 }
 
 pub fn cascade_spec(quality: QualityPreset) -> CascadeSpec {
-    match quality {
-        QualityPreset::Low => CascadeSpec {
-            count: 1,
-            resolution: 512,
-            far_splits: [24.0, 24.0, 24.0],
-        },
-        QualityPreset::Medium => CascadeSpec {
-            count: 2,
-            resolution: 1024,
-            far_splits: [14.0, 42.0, 42.0],
-        },
-        QualityPreset::High => CascadeSpec {
-            count: 3,
-            resolution: 2048,
-            far_splits: [9.0, 24.0, 52.0],
-        },
+    let s = quality.spec();
+    CascadeSpec {
+        count: s.shadow_cascades,
+        resolution: s.shadow_resolution,
+        far_splits: s.shadow_far_splits,
     }
 }
 
@@ -209,9 +198,18 @@ pub struct ShadowSystem {
     cascade_vp_bufs: Vec<wgpu::Buffer>,
     cascade_vp_bgs: Vec<wgpu::BindGroup>,
     cascade_views: Vec<wgpu::TextureView>,
+    depth_tex: Option<wgpu::Texture>,
     pub spec: CascadeSpec,
     pub available: bool,
     pub mode: ShadowMode,
+}
+
+impl Drop for ShadowSystem {
+    fn drop(&mut self) {
+        if let Some(tex) = self.depth_tex.take() {
+            tex.destroy();
+        }
+    }
 }
 
 impl ShadowSystem {
@@ -302,8 +300,8 @@ impl ShadowSystem {
 
         let Some(fmt) = depth_format else {
             log_shadow("No supported depth texture format for shadows; disabling shadows safely.");
-            let dummy = create_dummy_depth_array(device, wgpu::TextureFormat::Depth32Float);
-            let scene_bg = create_scene_bg(device, &scene_bgl, &uniform_buf, &dummy, &depth_sampler);
+            let (dummy_tex, dummy_view) = create_dummy_depth_array(device, wgpu::TextureFormat::Depth32Float);
+            let scene_bg = create_scene_bg(device, &scene_bgl, &uniform_buf, &dummy_view, &depth_sampler);
             return Self {
                 scene_bgl,
                 scene_bg,
@@ -314,6 +312,7 @@ impl ShadowSystem {
                 cascade_vp_bufs: Vec::new(),
                 cascade_vp_bgs: Vec::new(),
                 cascade_views: Vec::new(),
+                depth_tex: Some(dummy_tex),
                 spec: safe_spec,
                 available: false,
                 mode: ShadowMode::On,
@@ -412,8 +411,8 @@ impl ShadowSystem {
         });
         if let Some(err) = pollster::block_on(device.pop_error_scope()) {
             log_shadow(&format!("Shadow pipeline creation failed ({err}); disabling shadows safely."));
-            let dummy = create_dummy_depth_array(device, fmt);
-            let scene_bg = create_scene_bg(device, &scene_bgl, &uniform_buf, &dummy, &depth_sampler);
+            let (dummy_tex, dummy_view) = create_dummy_depth_array(device, fmt);
+            let scene_bg = create_scene_bg(device, &scene_bgl, &uniform_buf, &dummy_view, &depth_sampler);
             return Self {
                 scene_bgl,
                 scene_bg,
@@ -424,13 +423,14 @@ impl ShadowSystem {
                 cascade_vp_bufs,
                 cascade_vp_bgs,
                 cascade_views: Vec::new(),
+                depth_tex: Some(dummy_tex),
                 spec: safe_spec,
                 available: false,
                 mode: ShadowMode::On,
             };
         }
 
-        let (cascade_views, scene_bg, ok) = Self::allocate_targets(
+        let (depth_tex, cascade_views, scene_bg, ok) = Self::allocate_targets(
             device,
             &scene_bgl,
             &uniform_buf,
@@ -449,6 +449,7 @@ impl ShadowSystem {
             cascade_vp_bufs,
             cascade_vp_bgs,
             cascade_views,
+            depth_tex: Some(depth_tex),
             spec: safe_spec,
             available: ok,
             mode: ShadowMode::On,
@@ -462,7 +463,7 @@ impl ShadowSystem {
         depth_sampler: &wgpu::Sampler,
         fmt: wgpu::TextureFormat,
         spec: CascadeSpec,
-    ) -> (Vec<wgpu::TextureView>, wgpu::BindGroup, bool) {
+    ) -> (wgpu::Texture, Vec<wgpu::TextureView>, wgpu::BindGroup, bool) {
         device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -482,13 +483,14 @@ impl ShadowSystem {
         let val_err = pollster::block_on(device.pop_error_scope());
         let oom_err = pollster::block_on(device.pop_error_scope());
         if let Some(err) = val_err.or(oom_err) {
+            tex.destroy();
             log_shadow(&format!(
                 "Shadow texture allocation failed ({}x{}x{}: {err}); disabling shadows safely.",
                 spec.resolution, spec.resolution, spec.count
             ));
-            let dummy = create_dummy_depth_array(device, fmt);
-            let bg = create_scene_bg(device, scene_bgl, uniform_buf, &dummy, depth_sampler);
-            return (Vec::new(), bg, false);
+            let (dummy_tex, dummy_view) = create_dummy_depth_array(device, fmt);
+            let bg = create_scene_bg(device, scene_bgl, uniform_buf, &dummy_view, depth_sampler);
+            return (dummy_tex, Vec::new(), bg, false);
         }
 
         let array_view = tex.create_view(&wgpu::TextureViewDescriptor {
@@ -511,7 +513,7 @@ impl ShadowSystem {
             "Shadow CSM ready: {} cascade(s) @ {}x{} ({:?})",
             spec.count, spec.resolution, spec.resolution, fmt
         ));
-        (cascade_views, scene_bg, true)
+        (tex, cascade_views, scene_bg, true)
     }
 
     pub fn set_quality(&mut self, device: &wgpu::Device, quality: QualityPreset) {
@@ -526,7 +528,10 @@ impl ShadowSystem {
         if desired.resolution > max_dim {
             desired.resolution = max_dim.min(1024).max(256);
         }
-        let (views, bg, ok) = Self::allocate_targets(
+        if let Some(old) = self.depth_tex.take() {
+            old.destroy();
+        }
+        let (tex, views, bg, ok) = Self::allocate_targets(
             device,
             &self.scene_bgl,
             &self.uniform_buf,
@@ -535,6 +540,7 @@ impl ShadowSystem {
             desired,
         );
         self.spec = desired;
+        self.depth_tex = Some(tex);
         self.cascade_views = views;
         self.scene_bg = bg;
         self.available = ok;
@@ -624,7 +630,7 @@ impl ShadowSystem {
     }
 }
 
-fn create_dummy_depth_array(device: &wgpu::Device, fmt: wgpu::TextureFormat) -> wgpu::TextureView {
+fn create_dummy_depth_array(device: &wgpu::Device, fmt: wgpu::TextureFormat) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("doom-shadow-dummy"),
         size: wgpu::Extent3d {
@@ -639,10 +645,11 @@ fn create_dummy_depth_array(device: &wgpu::Device, fmt: wgpu::TextureFormat) -> 
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
-    tex.create_view(&wgpu::TextureViewDescriptor {
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
-    })
+    });
+    (tex, view)
 }
 
 fn create_scene_bg(

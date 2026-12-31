@@ -317,7 +317,16 @@ pub struct MaterialTextureSet {
     pub using_astc: bool,
     /// `[material][slot]` cached source bytes so Low/Med/High can rebuild GPU textures cleanly.
     sources: [[RawTextureSource; 4]; 4],
+    textures: Vec<wgpu::Texture>,
     pub missing_count: u32,
+}
+
+impl Drop for MaterialTextureSet {
+    fn drop(&mut self) {
+        for tex in self.textures.drain(..) {
+            tex.destroy();
+        }
+    }
 }
 
 impl MaterialTextureSet {
@@ -390,7 +399,7 @@ impl MaterialTextureSet {
         let sources: [[RawTextureSource; 4]; 4] = std::array::from_fn(|_| {
             std::array::from_fn(|_| RawTextureSource::Missing)
         });
-        let (bind_group, missing_count, used_astc) =
+        let (bind_group, textures, missing_count, used_astc) =
             Self::build_gpu_arrays(device, queue, &bgl, &sampler, &sources, using_astc, start_mip);
         Self {
             bgl,
@@ -398,6 +407,7 @@ impl MaterialTextureSet {
             sampler,
             using_astc: used_astc,
             sources,
+            textures,
             missing_count,
         }
     }
@@ -438,9 +448,12 @@ impl MaterialTextureSet {
         }
     }
 
-    /// Rebuild all 4 GPU texture arrays (e.g. after loading assets or toggling Low/Med/High).
+    /// Rebuild all 4 GPU texture arrays, explicitly destroying old textures first to avoid VRAM growth.
     pub fn rebuild(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, start_mip: usize) {
-        let (bg, missing, used_astc) = Self::build_gpu_arrays(
+        for tex in self.textures.drain(..) {
+            tex.destroy();
+        }
+        let (bg, textures, missing, used_astc) = Self::build_gpu_arrays(
             device,
             queue,
             &self.bgl,
@@ -450,6 +463,7 @@ impl MaterialTextureSet {
             start_mip,
         );
         self.bind_group = bg;
+        self.textures = textures;
         self.missing_count = missing;
         self.using_astc = used_astc;
     }
@@ -462,7 +476,7 @@ impl MaterialTextureSet {
         sources: &[[RawTextureSource; 4]; 4],
         using_astc: bool,
         start_mip: usize,
-    ) -> (wgpu::BindGroup, u32, bool) {
+    ) -> (wgpu::BindGroup, Vec<wgpu::Texture>, u32, bool) {
         let mut all_astc =
             using_astc && device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
         if using_astc && !all_astc {
@@ -472,10 +486,11 @@ impl MaterialTextureSet {
         }
 
         let mut missing_count = 0u32;
+        let mut textures = Vec::with_capacity(4);
         let views: [wgpu::TextureView; 4] = std::array::from_fn(|slot| {
             let is_srgb = slot == SLOT_ALBEDO;
             let is_normal = slot == SLOT_NORMAL;
-            let (view, missed) = if all_astc {
+            let (tex, view, missed) = if all_astc {
                 match upload_astc_array(device, queue, sources, slot, is_srgb, start_mip) {
                     Ok(res) => res,
                     Err(e) => {
@@ -492,6 +507,7 @@ impl MaterialTextureSet {
             } else {
                 upload_rgba_array(device, queue, sources, slot, is_srgb, is_normal, start_mip)
             };
+            textures.push(tex);
             missing_count += missed;
             view
         });
@@ -522,7 +538,7 @@ impl MaterialTextureSet {
                 },
             ],
         });
-        (bg, missing_count, all_astc)
+        (bg, textures, missing_count, all_astc)
     }
 }
 
@@ -533,7 +549,7 @@ fn upload_astc_array(
     slot: usize,
     is_srgb: bool,
     start_mip: usize,
-) -> Result<(wgpu::TextureView, u32), String> {
+) -> Result<(wgpu::Texture, wgpu::TextureView, u32), String> {
     let fallback_bytes = if is_srgb {
         MISSING_SRGB_PBMIP
     } else {
@@ -727,7 +743,7 @@ fn upload_astc_array(
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
-    Ok((view, missing))
+    Ok((tex, view, missing))
 }
 
 fn upload_rgba_array(
@@ -738,7 +754,7 @@ fn upload_rgba_array(
     is_srgb: bool,
     is_normal: bool,
     start_mip: usize,
-) -> (wgpu::TextureView, u32) {
+) -> (wgpu::Texture, wgpu::TextureView, u32) {
     const BASE: u32 = 512;
     let skip = start_mip.min(1); // 0 -> 512x512, 1 -> 256x256
     let target_size = (BASE >> skip).max(1);
@@ -839,7 +855,7 @@ fn upload_rgba_array(
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
-    (view, missing)
+    (tex, view, missing)
 }
 
 #[cfg(test)]

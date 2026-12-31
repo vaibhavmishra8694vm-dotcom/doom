@@ -548,6 +548,21 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetQuality(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeParseQuality<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    raw: JString<'a>,
+) -> jint {
+    jni_guard("nativeParseQuality", crate::gpu::QualityPreset::DEFAULT as jint, || {
+        let text: String = env
+            .get_string(&raw)
+            .map(|s| s.into())
+            .unwrap_or_default();
+        crate::gpu::QualityPreset::parse_saved(&text) as jint
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetDrawCalls(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,

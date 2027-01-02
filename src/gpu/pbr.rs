@@ -450,6 +450,10 @@ impl MaterialTextureSet {
 
     /// Rebuild all 4 GPU texture arrays, explicitly destroying old textures first to avoid VRAM growth.
     pub fn rebuild(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, start_mip: usize) {
+        // Flush any pending queue.write_texture copies targeting the old textures
+        // before calling Texture::destroy(); otherwise the next Queue::submit fails
+        // with "Texture ... has been destroyed".
+        queue.submit(std::iter::empty());
         for tex in self.textures.drain(..) {
             tex.destroy();
         }

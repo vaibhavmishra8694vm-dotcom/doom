@@ -72,6 +72,7 @@ pub struct Game {
     pub banner_timer: f32,
     pub nearby_prompt: String,
     pub best_score: u32,
+    pub gps: crate::roads::GpsState,
     #[cfg(feature = "cpu-renderer")]
     pub abgr_fb: Vec<u32>,
     seed_counter: u64,
@@ -101,6 +102,7 @@ impl Game {
             banner_timer: 0.0,
             nearby_prompt: String::new(),
             best_score: 0,
+            gps: crate::roads::GpsState::default(),
             #[cfg(feature = "cpu-renderer")]
             abgr_fb: vec![0u32; FB_W * FB_H],
             seed_counter: seed,
@@ -110,6 +112,14 @@ impl Game {
         #[cfg(feature = "cpu-renderer")]
         game.render();
         game
+    }
+
+    pub fn set_waypoint(&mut self, wx: f32, wy: f32) {
+        self.gps.set_waypoint(&self.world.roads, self.player.x, self.player.y, wx, wy);
+    }
+
+    pub fn clear_waypoint(&mut self) {
+        self.gps.clear();
     }
 
     pub fn set_camera_config(&mut self, config: CameraConfig) {
@@ -266,6 +276,7 @@ impl Game {
             2,
         );
         self.ingest_world_spawns();
+        self.gps.update(&self.world.roads, self.player.x, self.player.y);
 
         // Check player death
         if self.player.hp <= 0.0 {

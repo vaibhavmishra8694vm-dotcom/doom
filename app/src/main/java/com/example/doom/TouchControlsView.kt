@@ -1,14 +1,18 @@
 package com.example.doom
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.MotionEvent
 import android.view.View
+import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -90,6 +94,32 @@ class TouchControlsView(
     private var perfLine1: String = "-- FPS  AVG --  MAX --"
     private var perfLine2: String = "MEM -- MB  DRAWS --"
     private var hudText: String = "DOOM 3D (HDR)"
+
+    // Step 16: Cached rotating minimap + interactive full map + A* GPS route state
+    private var mapStaticData: FloatArray = FloatArray(0)
+    private var mapDynamicData: FloatArray = FloatArray(0)
+    private var lastMapStaticPollMs: Long = 0L
+    private var lastMapDynPollMs: Long = 0L
+    private var lastMinimapRenderMs: Long = 0L
+    private var lastMinimapPx: Float = -9999f
+    private var lastMinimapPy: Float = -9999f
+    private var lastMinimapRouteLen: Int = -1
+    private val minimapSizePx = 128
+    private var minimapBitmap: Bitmap? = null
+    private var minimapCanvas: Canvas? = null
+    private val minimapClipPath = Path()
+    private val minimapRect = RectF()
+    private val mapClearRect = RectF()
+    private val arrowPath = Path()
+    private var mapCenterX: Float = 20f
+    private var mapCenterY: Float = 8.5f
+    private var mapZoom: Float = 7.5f // pixels per world unit
+    private var mapDragActive: Boolean = false
+    private var mapMovedDist: Float = 0f
+    private var mapLastX: Float = 0f
+    private var mapLastY: Float = 0f
+    private var mapLastPinchDist: Float = 0f
+    private val mapPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     fun setInitialSettings(quality: Int, cap30: Boolean) {
         qualityLevel = quality.coerceIn(0, 2)
@@ -180,6 +210,13 @@ class TouchControlsView(
             mode = newMode
             if (newMode != NativeBridge.MODE_PLAYING) {
                 clearHeldControls()
+            }
+            if (newMode == NativeBridge.MODE_WORLD_MAP) {
+                pollMapData(forceStatic = true, forceDyn = true)
+                if (mapDynamicData.size >= 3) {
+                    mapCenterX = mapDynamicData[0]
+                    mapCenterY = mapDynamicData[1]
+                }
             }
             layoutControls(width, height)
             invalidate()
@@ -296,6 +333,19 @@ class TouchControlsView(
         }
         btn(BtnId.MAP).rect.set(wf - m - utilW * 2 - gap - 68f * density, topY, wf - m - utilW - gap - 68f * density, topY + utilH)
         btn(BtnId.PAUSE).rect.set(wf - m - utilW - 68f * density, topY, wf - m - 68f * density, topY + utilH)
+
+        // Top-right rotating minimap (fits strictly inside the reserved 68dp corner slot)
+        val mmSize = 62f * density
+        val mmRight = wf - 8f * density
+        val mmTop = 8f * density
+        minimapRect.set(mmRight - mmSize, mmTop, mmRight, mmTop + mmSize)
+        minimapClipPath.reset()
+        minimapClipPath.addOval(minimapRect, Path.Direction.CW)
+
+        // Full map clear-waypoint button (bottom center)
+        val clrW = 96f * density
+        val clrH = 34f * density
+        mapClearRect.set((wf - clrW) * 0.5f, hf - m - clrH, (wf + clrW) * 0.5f, hf - m)
 
         // Context-sensitive START / RESTART / RESUME buttons
         val cw = 136f * density
@@ -417,6 +467,24 @@ class TouchControlsView(
                 ) {
                     joyPointerId = pid
                     updateJoystick(x, y)
+                } else if (mode == NativeBridge.MODE_WORLD_MAP) {
+                    if (mapClearRect.contains(x, y)) {
+                        NativeBridge.nativeClearWaypoint()
+                        pollMapData(forceStatic = false, forceDyn = true)
+                    } else if (event.pointerCount >= 2) {
+                        mapLastPinchDist = hypot(
+                            event.getX(0) - event.getX(1),
+                            event.getY(0) - event.getY(1)
+                        ).coerceAtLeast(1f)
+                        mapDragActive = false
+                    } else {
+                        mapDragActive = true
+                        mapMovedDist = 0f
+                        mapLastX = x
+                        mapLastY = y
+                    }
+                } else if (mode == NativeBridge.MODE_PLAYING && minimapRect.contains(x, y)) {
+                    NativeBridge.nativeTriggerAction(NativeBridge.ACTION_MAP)
                 } else if (mode == NativeBridge.MODE_PLAYING &&
                     aimPointerId == MotionEvent.INVALID_POINTER_ID &&
                     x >= width * 0.42f
@@ -430,6 +498,31 @@ class TouchControlsView(
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (mode == NativeBridge.MODE_WORLD_MAP) {
+                    if (event.pointerCount >= 2) {
+                        val dist = hypot(
+                            event.getX(0) - event.getX(1),
+                            event.getY(0) - event.getY(1)
+                        ).coerceAtLeast(1f)
+                        if (mapLastPinchDist > 1f) {
+                            mapZoom = (mapZoom * (dist / mapLastPinchDist)).coerceIn(2.0f, 28.0f)
+                        }
+                        mapLastPinchDist = dist
+                        mapDragActive = false
+                        invalidate()
+                        return true
+                    } else if (mapDragActive) {
+                        val dx = event.getX(0) - mapLastX
+                        val dy = event.getY(0) - mapLastY
+                        mapMovedDist += abs(dx) + abs(dy)
+                        mapLastX = event.getX(0)
+                        mapLastY = event.getY(0)
+                        mapCenterX -= dx / mapZoom
+                        mapCenterY -= dy / mapZoom
+                        invalidate()
+                        return true
+                    }
+                }
                 for (p in 0 until event.pointerCount) {
                     val pid = event.getPointerId(p)
                     val x = event.getX(p)
@@ -452,12 +545,28 @@ class TouchControlsView(
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
                 if (action == MotionEvent.ACTION_CANCEL) {
+                    mapDragActive = false
+                    mapLastPinchDist = 0f
                     clearHeldControls()
                 } else {
                     val pid = event.getPointerId(idx)
                     val bid = pointerButtons.remove(pid)
                     if (bid != null) {
                         btn(bid).pressed = false
+                    }
+                    if (mode == NativeBridge.MODE_WORLD_MAP && mapDragActive && bid == null) {
+                        if (mapMovedDist < 10f * density) {
+                            val sx = event.getX(idx)
+                            val sy = event.getY(idx)
+                            val wx = mapCenterX + (sx - width * 0.5f) / mapZoom
+                            val wy = mapCenterY + (sy - height * 0.5f) / mapZoom
+                            NativeBridge.nativeSetWaypoint(wx, wy)
+                            pollMapData(forceStatic = false, forceDyn = true)
+                        }
+                        mapDragActive = false
+                    }
+                    if (event.pointerCount <= 2) {
+                        mapLastPinchDist = 0f
                     }
                     if (pid == camSliderPointerId) {
                         camSliderPointerId = MotionEvent.INVALID_POINTER_ID
@@ -632,7 +741,7 @@ class TouchControlsView(
             val w2 = textPaint.measureText(perfLine2)
             val pw = maxOf(w1, w2) + 16f * density
             val ph = 36f * density
-            val topEdge = 48f * density
+            val topEdge = 76f * density
             val perfRect = RectF(width - pw - 14f * density, topEdge, width - 14f * density, topEdge + ph)
             fillPaint.color = Color.argb(170, 14, 10, 14)
             canvas.drawRoundRect(perfRect, 5f * density, 5f * density, fillPaint)
@@ -669,13 +778,13 @@ class TouchControlsView(
                 canvas.drawText("YOU DIED", width * 0.5f, height * 0.44f, textPaint)
             }
             NativeBridge.MODE_WORLD_MAP -> {
-                textPaint.textSize = 18f * density
-                canvas.drawText("3D WORLD MAP (PHASE 2+ HUD)", width * 0.5f, height * 0.48f, textPaint)
+                drawFullWorldMap(canvas)
             }
         }
 
-        // Draw virtual joystick, crosshair & optional 1P placeholder weapon only during active gameplay
+        // Draw virtual joystick, crosshair, minimap & optional 1P placeholder weapon only during active gameplay
         if (mode == NativeBridge.MODE_PLAYING) {
+            drawRotatingMinimap(canvas)
             if (cameraMode == 1) {
                 val firing = btn(BtnId.FIRE).pressed
                 val targetKick = if (firing) 1f else 0f
@@ -835,5 +944,212 @@ class TouchControlsView(
             canvas.drawText("RST", camResetRect.centerX(), ry, textPaint)
             textPaint.textAlign = prevAlignCam
         }
+    }
+
+    private fun pollMapData(forceStatic: Boolean, forceDyn: Boolean) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (forceStatic || mapStaticData.isEmpty() || now - lastMapStaticPollMs >= 1500L) {
+            mapStaticData = NativeBridge.nativeGetMapStaticData()
+            lastMapStaticPollMs = now
+        }
+        if (forceDyn || mapDynamicData.isEmpty() || now - lastMapDynPollMs >= 100L) {
+            mapDynamicData = NativeBridge.nativeGetMapDynamicData()
+            lastMapDynPollMs = now
+        }
+    }
+
+    private fun drawMapGeometry(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        centerX: Float,
+        centerY: Float,
+        scale: Float,
+        showWaypoint: Boolean
+    ) {
+        val stat = mapStaticData
+        if (stat.isNotEmpty()) {
+            var idx = 0
+            val edgeCount = stat[idx++].toInt()
+            // Roads
+            mapPaint.style = Paint.Style.STROKE
+            mapPaint.strokeCap = Paint.Cap.ROUND
+            mapPaint.color = Color.rgb(92, 96, 108)
+            var ei = 0
+            while (ei < edgeCount && idx + 4 < stat.size) {
+                val x1 = cx + (stat[idx++] - centerX) * scale
+                val y1 = cy + (stat[idx++] - centerY) * scale
+                val x2 = cx + (stat[idx++] - centerX) * scale
+                val y2 = cy + (stat[idx++] - centerY) * scale
+                val w = stat[idx++]
+                mapPaint.strokeWidth = max(2f, w * scale)
+                canvas.drawLine(x1, y1, x2, y2, mapPaint)
+                ei++
+            }
+            // Buildings
+            if (idx < stat.size) {
+                val bldgCount = stat[idx++].toInt()
+                mapPaint.style = Paint.Style.FILL
+                mapPaint.color = Color.rgb(162, 118, 92)
+                var bi = 0
+                while (bi < bldgCount && idx + 1 < stat.size) {
+                    val tx = stat[idx++]
+                    val ty = stat[idx++]
+                    val sx = cx + (tx - centerX) * scale
+                    val sy = cy + (ty - centerY) * scale
+                    canvas.drawRect(sx, sy, sx + max(1.5f, scale), sy + max(1.5f, scale), mapPaint)
+                    bi++
+                }
+            }
+        }
+
+        // GPS A* route polyline & waypoint marker
+        val dyn = mapDynamicData
+        if (dyn.size >= 7) {
+            val hasWp = dyn[3] > 0.5f
+            val wx = dyn[4]
+            val wy = dyn[5]
+            val routeLen = dyn[6].toInt()
+            if (routeLen >= 2 && dyn.size >= 7 + routeLen * 2) {
+                mapPaint.style = Paint.Style.STROKE
+                mapPaint.strokeCap = Paint.Cap.ROUND
+                mapPaint.strokeJoin = Paint.Join.ROUND
+                mapPaint.strokeWidth = max(2.5f, 0.7f * scale).coerceAtMost(8f * density)
+                mapPaint.color = Color.rgb(48, 224, 255)
+                var i = 0
+                var prevX = cx + (dyn[7] - centerX) * scale
+                var prevY = cy + (dyn[8] - centerY) * scale
+                while (i + 1 < routeLen) {
+                    val nx = cx + (dyn[7 + (i + 1) * 2] - centerX) * scale
+                    val ny = cy + (dyn[7 + (i + 1) * 2 + 1] - centerY) * scale
+                    canvas.drawLine(prevX, prevY, nx, ny, mapPaint)
+                    prevX = nx
+                    prevY = ny
+                    i++
+                }
+            }
+            if (showWaypoint && hasWp) {
+                val sx = cx + (wx - centerX) * scale
+                val sy = cy + (wy - centerY) * scale
+                mapPaint.style = Paint.Style.FILL
+                mapPaint.color = Color.rgb(255, 196, 48)
+                canvas.drawCircle(sx, sy, 5.5f * density, mapPaint)
+                mapPaint.style = Paint.Style.STROKE
+                mapPaint.strokeWidth = 1.8f * density
+                mapPaint.color = Color.rgb(255, 72, 48)
+                canvas.drawCircle(sx, sy, 9f * density, mapPaint)
+            }
+        }
+    }
+
+    private fun redrawMinimapCache(px: Float, py: Float, routeLen: Int, nowMs: Long) {
+        val bmp = minimapBitmap ?: Bitmap.createBitmap(minimapSizePx, minimapSizePx, Bitmap.Config.ARGB_8888).also {
+            minimapBitmap = it
+            minimapCanvas = Canvas(it)
+        }
+        val c = minimapCanvas ?: return
+        c.drawColor(Color.rgb(20, 22, 28))
+        val half = minimapSizePx * 0.5f
+        val mmScale = 2.6f // world units -> cached bitmap pixels (~49 unit diameter)
+        drawMapGeometry(c, half, half, px, py, mmScale, showWaypoint = true)
+        lastMinimapPx = px
+        lastMinimapPy = py
+        lastMinimapRouteLen = routeLen
+        lastMinimapRenderMs = nowMs
+    }
+
+    private fun drawPlayerArrow(canvas: Canvas, cx: Float, cy: Float, r: Float, angleDeg: Float) {
+        canvas.save()
+        canvas.translate(cx, cy)
+        canvas.rotate(angleDeg)
+        arrowPath.reset()
+        arrowPath.moveTo(0f, -r)
+        arrowPath.lineTo(r * 0.7f, r * 0.8f)
+        arrowPath.lineTo(0f, r * 0.35f)
+        arrowPath.lineTo(-r * 0.7f, r * 0.8f)
+        arrowPath.close()
+        mapPaint.style = Paint.Style.FILL
+        mapPaint.color = Color.rgb(108, 255, 148)
+        canvas.drawPath(arrowPath, mapPaint)
+        mapPaint.style = Paint.Style.STROKE
+        mapPaint.strokeWidth = 1.2f * density
+        mapPaint.color = Color.rgb(16, 32, 22)
+        canvas.drawPath(arrowPath, mapPaint)
+        canvas.restore()
+    }
+
+    private fun drawRotatingMinimap(canvas: Canvas) {
+        pollMapData(forceStatic = false, forceDyn = false)
+        val dyn = mapDynamicData
+        if (dyn.size < 7) return
+        val px = dyn[0]
+        val py = dyn[1]
+        val yaw = dyn[2]
+        val routeLen = dyn[6].toInt()
+        val now = android.os.SystemClock.uptimeMillis()
+
+        // Cheap cached bitmap update: only redraw when player moves >= 0.8u, route changes, or >= 150ms elapsed.
+        val moved = hypot(px - lastMinimapPx, py - lastMinimapPy)
+        if (minimapBitmap == null || moved >= 0.8f || routeLen != lastMinimapRouteLen || now - lastMinimapRenderMs >= 150L) {
+            redrawMinimapCache(px, py, routeLen, now)
+        }
+
+        val bmp = minimapBitmap ?: return
+        val cx = minimapRect.centerX()
+        val cy = minimapRect.centerY()
+        val rotDeg = -(Math.toDegrees(yaw.toDouble()).toFloat() + 90f)
+
+        canvas.save()
+        canvas.clipPath(minimapClipPath)
+        fillPaint.color = Color.argb(210, 18, 20, 26)
+        canvas.drawOval(minimapRect, fillPaint)
+        canvas.rotate(rotDeg, cx, cy)
+        val drawHalf = minimapRect.width() * 0.72f
+        canvas.drawBitmap(bmp, null, RectF(cx - drawHalf, cy - drawHalf, cx + drawHalf, cy + drawHalf), null)
+        canvas.restore()
+
+        // Fixed forward-pointing player arrow at minimap center
+        drawPlayerArrow(canvas, cx, cy, 5.5f * density, 0f)
+
+        // Minimap border ring
+        strokePaint.color = Color.argb(220, 198, 178, 128)
+        canvas.drawOval(minimapRect, strokePaint)
+    }
+
+    private fun drawFullWorldMap(canvas: Canvas) {
+        pollMapData(forceStatic = false, forceDyn = false)
+        fillPaint.color = Color.argb(228, 14, 16, 22)
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fillPaint)
+
+        val cx = width * 0.5f
+        val cy = height * 0.5f
+        drawMapGeometry(canvas, cx, cy, mapCenterX, mapCenterY, mapZoom, showWaypoint = true)
+
+        val dyn = mapDynamicData
+        if (dyn.size >= 3) {
+            val px = cx + (dyn[0] - mapCenterX) * mapZoom
+            val py = cy + (dyn[1] - mapCenterY) * mapZoom
+            val deg = Math.toDegrees(dyn[2].toDouble()).toFloat() + 90f
+            drawPlayerArrow(canvas, px, py, 8f * density, deg)
+        }
+
+        // Header & hints
+        val prevAlign = textPaint.textAlign
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.textSize = 14f * density
+        textPaint.color = Color.rgb(255, 214, 102)
+        canvas.drawText("WORLD MAP  •  DRAG PAN  •  PINCH ZOOM  •  TAP WAYPOINT", cx, 26f * density, textPaint)
+
+        // Clear waypoint button
+        val hasWp = dyn.size >= 4 && dyn[3] > 0.5f
+        fillPaint.color = if (hasWp) Color.argb(200, 128, 42, 32) else Color.argb(120, 48, 48, 56)
+        canvas.drawRoundRect(mapClearRect, 6f * density, 6f * density, fillPaint)
+        strokePaint.color = if (hasWp) Color.rgb(255, 164, 96) else Color.argb(120, 140, 140, 150)
+        canvas.drawRoundRect(mapClearRect, 6f * density, 6f * density, strokePaint)
+        textPaint.textSize = 11f * density
+        textPaint.color = if (hasWp) Color.WHITE else Color.argb(150, 200, 200, 210)
+        val cty = mapClearRect.centerY() - (textPaint.descent() + textPaint.ascent()) * 0.5f
+        canvas.drawText("CLEAR WP", mapClearRect.centerX(), cty, textPaint)
+        textPaint.textAlign = prevAlign
     }
 }

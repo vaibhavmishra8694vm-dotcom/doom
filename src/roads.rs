@@ -1,6 +1,7 @@
 //! Data-driven road network graph for open-world streets, future traffic, and GPS (Step 11/50).
 
-use std::collections::{HashSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 use crate::math::Rng;
 
@@ -335,6 +336,179 @@ impl RoadGraph {
         }
         visited.len() == self.nodes.len()
     }
+
+    /// Nearest graph node to world position `(wx, wy)`.
+    pub fn nearest_node(&self, wx: f32, wy: f32) -> Option<u32> {
+        let mut best: Option<(u32, f32)> = None;
+        for n in &self.nodes {
+            let d2 = (n.x - wx).powi(2) + (n.y - wy).powi(2);
+            if best.map_or(true, |(_, bd)| d2 < bd) {
+                best = Some((n.id, d2));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    /// Undirected A* shortest path on the road graph using Euclidean edge lengths.
+    /// Returns `None` if either node is missing or no path connects them.
+    pub fn find_path_astar(&self, start_id: u32, goal_id: u32) -> Option<Vec<u32>> {
+        let goal = self.node(goal_id)?;
+        let _start = self.node(start_id)?;
+        if start_id == goal_id {
+            return Some(vec![start_id]);
+        }
+
+        #[derive(Clone, Copy)]
+        struct HeapItem {
+            f: f32,
+            id: u32,
+        }
+        impl PartialEq for HeapItem {
+            fn eq(&self, o: &Self) -> bool {
+                self.f.to_bits() == o.f.to_bits() && self.id == o.id
+            }
+        }
+        impl Eq for HeapItem {}
+        impl Ord for HeapItem {
+            fn cmp(&self, o: &Self) -> Ordering {
+                // Reverse order so BinaryHeap acts as a min-heap on `f`.
+                o.f.total_cmp(&self.f).then_with(|| o.id.cmp(&self.id))
+            }
+        }
+        impl PartialOrd for HeapItem {
+            fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+                Some(self.cmp(o))
+            }
+        }
+
+        let mut open = BinaryHeap::new();
+        let mut came_from: HashMap<u32, u32> = HashMap::new();
+        let mut g_score: HashMap<u32, f32> = HashMap::new();
+        let h = |nid: u32| -> f32 {
+            self.node(nid)
+                .map_or(0.0, |n| (n.x - goal.x).hypot(n.y - goal.y))
+        };
+
+        g_score.insert(start_id, 0.0);
+        open.push(HeapItem { f: h(start_id), id: start_id });
+
+        while let Some(HeapItem { id: cur, .. }) = open.pop() {
+            if cur == goal_id {
+                let mut path = vec![cur];
+                let mut step = cur;
+                while let Some(&prev) = came_from.get(&step) {
+                    path.push(prev);
+                    step = prev;
+                }
+                path.reverse();
+                return Some(path);
+            }
+            let Some(cn) = self.node(cur) else { continue };
+            let cur_g = g_score.get(&cur).copied().unwrap_or(f32::INFINITY);
+
+            for e in &self.edges {
+                let next_id = if e.from == cur {
+                    e.to
+                } else if e.to == cur {
+                    e.from
+                } else {
+                    continue;
+                };
+                let Some(nn) = self.node(next_id) else { continue };
+                let tentative_g = cur_g + (nn.x - cn.x).hypot(nn.y - cn.y);
+                let prev_g = g_score.get(&next_id).copied().unwrap_or(f32::INFINITY);
+                if tentative_g + 1e-5 < prev_g {
+                    came_from.insert(next_id, cur);
+                    g_score.insert(next_id, tentative_g);
+                    open.push(HeapItem { f: tentative_g + h(next_id), id: next_id });
+                }
+            }
+        }
+        None
+    }
+
+    /// Computes world-space route polyline from `(from_x, from_y)` to `(to_x, to_y)` along roads.
+    pub fn find_route_points(&self, from_x: f32, from_y: f32, to_x: f32, to_y: f32) -> Vec<[f32; 2]> {
+        let (Some(start), Some(goal)) = (self.nearest_node(from_x, from_y), self.nearest_node(to_x, to_y)) else {
+            return Vec::new();
+        };
+        let Some(node_ids) = self.find_path_astar(start, goal) else {
+            return Vec::new();
+        };
+        let mut pts = Vec::with_capacity(node_ids.len() + 2);
+        pts.push([from_x, from_y]);
+        for nid in node_ids {
+            if let Some(n) = self.node(nid) {
+                pts.push([n.x, n.y]);
+            }
+        }
+        pts.push([to_x, to_y]);
+        pts
+    }
+}
+
+/// Shortest Euclidean distance from point `(px, py)` to polyline `pts`.
+pub fn distance_to_polyline(px: f32, py: f32, pts: &[[f32; 2]]) -> f32 {
+    if pts.is_empty() {
+        return f32::INFINITY;
+    }
+    if pts.len() == 1 {
+        return (px - pts[0][0]).hypot(py - pts[0][1]);
+    }
+    let mut best = f32::INFINITY;
+    for seg in pts.windows(2) {
+        let (ax, ay) = (seg[0][0], seg[0][1]);
+        let (bx, by) = (seg[1][0], seg[1][1]);
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 1e-6 {
+            (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let qx = ax + dx * t;
+        let qy = ay + dy * t;
+        best = best.min((px - qx).hypot(py - qy));
+    }
+    best
+}
+
+pub const GPS_RECALC_DIST: f32 = 3.0;
+pub const GPS_ARRIVAL_DIST: f32 = 1.6;
+
+/// Active player GPS waypoint and A* road route state.
+#[derive(Clone, Debug, Default)]
+pub struct GpsState {
+    pub waypoint: Option<[f32; 2]>,
+    pub route: Vec<[f32; 2]>,
+    pub recalc_count: u32,
+}
+
+impl GpsState {
+    pub fn set_waypoint(&mut self, roads: &RoadGraph, px: f32, py: f32, tx: f32, ty: f32) {
+        self.waypoint = Some([tx, ty]);
+        self.route = roads.find_route_points(px, py, tx, ty);
+        self.recalc_count = self.recalc_count.saturating_add(1);
+    }
+
+    pub fn clear(&mut self) {
+        self.waypoint = None;
+        self.route.clear();
+    }
+
+    /// Updates route on arrival or recalculates automatically if player drifts off-route.
+    pub fn update(&mut self, roads: &RoadGraph, px: f32, py: f32) {
+        let Some([tx, ty]) = self.waypoint else { return };
+        if (px - tx).hypot(py - ty) <= GPS_ARRIVAL_DIST {
+            self.clear();
+            return;
+        }
+        if self.route.is_empty() || distance_to_polyline(px, py, &self.route) > GPS_RECALC_DIST {
+            self.route = roads.find_route_points(px, py, tx, ty);
+            self.recalc_count = self.recalc_count.saturating_add(1);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -455,5 +629,54 @@ mod tests {
         assert_eq!(g.curb_height_at(8.5, 8.5), 0.0);
         // Edge shoulder outside main width is raised footpath
         assert!(g.is_footpath_point(16.0, 8.5 + 1.5 + 0.4));
+    }
+
+    #[test]
+    fn astar_finds_shortest_path_on_road_graph() {
+        let g = RoadGraph::generate_test_district(42);
+        // Node 0 (8.5, -7.5) -> Node 8 (40.5, 24.5): Manhattan distance = 64.0 (4 edges of length 16.0)
+        let path = g.find_path_astar(0, 8).expect("path must exist on connected grid");
+        assert_eq!(path.first(), Some(&0));
+        assert_eq!(path.last(), Some(&8));
+        assert_eq!(path.len(), 5, "shortest grid path must use 4 edges (5 nodes), got {path:?}");
+        let mut total = 0.0f32;
+        for w in path.windows(2) {
+            let a = g.node(w[0]).unwrap();
+            let b = g.node(w[1]).unwrap();
+            total += (b.x - a.x).hypot(b.y - a.y);
+        }
+        assert!((total - 64.0).abs() < 1e-3, "expected shortest length 64.0, got {total}");
+    }
+
+    #[test]
+    fn astar_returns_none_for_unreachable_target() {
+        let mut g = RoadGraph::generate_test_district(42);
+        // Add isolated unreachable node 99 with no connecting edges
+        g.nodes.push(RoadNode { id: 99, x: 200.0, y: 200.0 });
+        assert!(g.find_path_astar(0, 99).is_none());
+        assert!(g.find_route_points(8.5, 8.5, 200.0, 200.0).is_empty());
+    }
+
+    #[test]
+    fn gps_recalculates_when_player_leaves_route() {
+        let g = RoadGraph::generate_test_district(42);
+        let mut gps = GpsState::default();
+        gps.set_waypoint(&g, 8.5, 8.5, 40.5, 8.5);
+        assert_eq!(gps.recalc_count, 1);
+        assert!(!gps.route.is_empty());
+
+        // Stay on route -> no recalculation
+        gps.update(&g, 16.0, 8.5);
+        assert_eq!(gps.recalc_count, 1);
+
+        // Drift far off-route (> GPS_RECALC_DIST) -> recalculates from new player position
+        gps.update(&g, 16.0, 18.0);
+        assert_eq!(gps.recalc_count, 2);
+        assert!((gps.route[0][0] - 16.0).abs() < 1e-3 && (gps.route[0][1] - 18.0).abs() < 1e-3);
+
+        // Arrive at waypoint -> clears route and waypoint
+        gps.update(&g, 40.5, 8.5);
+        assert!(gps.waypoint.is_none());
+        assert!(gps.route.is_empty());
     }
 }

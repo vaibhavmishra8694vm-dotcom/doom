@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
 
 use jni::objects::{JByteArray, JClass, JObject, JString};
-use jni::sys::{jboolean, jfloat, jint, jlong};
+use jni::sys::{jboolean, jfloat, jfloatArray, jint, jlong};
 use jni::JNIEnv;
 use raw_window_handle::{
     AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle,
@@ -660,6 +660,119 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetTriangles(
             .map(|g| g.last_triangles() as jint)
             .unwrap_or(0)
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeSetWaypoint(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    wx: jfloat,
+    wy: jfloat,
+) {
+    jni_guard("nativeSetWaypoint", (), || {
+        if let Some(s) = lock_state().as_mut() {
+            s.game.set_waypoint(wx, wy);
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeClearWaypoint(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    jni_guard("nativeClearWaypoint", (), || {
+        if let Some(s) = lock_state().as_mut() {
+            s.game.clear_waypoint();
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetMapStaticData(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jfloatArray {
+    let mut data: Vec<f32> = Vec::new();
+    jni_guard("nativeGetMapStaticData", (), || {
+        if let Some(s) = lock_state().as_ref() {
+            let roads = &s.game.world.roads;
+            data.push(roads.edges.len() as f32);
+            for e in &roads.edges {
+                if let (Some(a), Some(b)) = (roads.node(e.from), roads.node(e.to)) {
+                    data.push(a.x);
+                    data.push(a.y);
+                    data.push(b.x);
+                    data.push(b.y);
+                    data.push(e.width);
+                }
+            }
+            let bldg_count_idx = data.len();
+            data.push(0.0);
+            let mut bldgs = 0u32;
+            let cs = crate::world::CHUNK_SIZE;
+            for (&(cx, cy), chunk) in &s.game.world.chunks {
+                for ly in 0..cs {
+                    for lx in 0..cs {
+                        let t = chunk.get(lx as usize, ly as usize);
+                        if matches!(t.kind, crate::world::TileKind::Wall { .. }) {
+                            data.push((cx * cs + lx) as f32);
+                            data.push((cy * cs + ly) as f32);
+                            bldgs += 1;
+                        }
+                    }
+                }
+            }
+            data[bldg_count_idx] = bldgs as f32;
+        }
+    });
+    match env.new_float_array(data.len() as i32) {
+        Ok(arr) => {
+            if !data.is_empty() {
+                let _ = env.set_float_array_region(&arr, 0, &data);
+            }
+            arr.into_raw()
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeGetMapDynamicData(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jfloatArray {
+    let mut data: Vec<f32> = Vec::with_capacity(24);
+    jni_guard("nativeGetMapDynamicData", (), || {
+        if let Some(s) = lock_state().as_ref() {
+            data.push(s.game.player.x);
+            data.push(s.game.player.y);
+            data.push(s.game.player.angle);
+            if let Some([wx, wy]) = s.game.gps.waypoint {
+                data.push(1.0);
+                data.push(wx);
+                data.push(wy);
+            } else {
+                data.push(0.0);
+                data.push(0.0);
+                data.push(0.0);
+            }
+            data.push(s.game.gps.route.len() as f32);
+            for pt in &s.game.gps.route {
+                data.push(pt[0]);
+                data.push(pt[1]);
+            }
+        }
+    });
+    match env.new_float_array(data.len() as i32) {
+        Ok(arr) => {
+            if !data.is_empty() {
+                let _ = env.set_float_array_region(&arr, 0, &data);
+            }
+            arr.into_raw()
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]

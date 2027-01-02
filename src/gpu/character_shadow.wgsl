@@ -6,9 +6,7 @@ struct LightVp {
 
 struct SkinUniform {
     model: mat4x4<f32>,
-    joints: array<mat4x4<f32>, 32>,
-    base_color: vec4<f32>,
-    params: vec4<f32>,
+    joints: array<mat4x4<f32>, 64>,
 };
 
 @group(0) @binding(0)
@@ -32,10 +30,10 @@ fn vs_char_shadow(
     );
     if (wsum >= 1e-5) {
         let w = weights / wsum;
-        s_mat = skin.joints[min(joints.x, 31u)] * w.x
-            + skin.joints[min(joints.y, 31u)] * w.y
-            + skin.joints[min(joints.z, 31u)] * w.z
-            + skin.joints[min(joints.w, 31u)] * w.w;
+        s_mat = skin.joints[min(joints.x, 63u)] * w.x
+            + skin.joints[min(joints.y, 63u)] * w.y
+            + skin.joints[min(joints.z, 63u)] * w.z
+            + skin.joints[min(joints.w, 63u)] * w.w;
     }
     let world = skin.model * s_mat * vec4<f32>(pos, 1.0);
     return light_vp.mat * world;

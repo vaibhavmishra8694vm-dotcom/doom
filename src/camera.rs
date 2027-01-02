@@ -41,6 +41,42 @@ pub const RETURN_SPEED: f32 = 6.5;
 pub const CHAR_TURN_SPEED: f32 = 11.5;
 /// Maximum crosshair raycast range when converging shots onto open air.
 pub const AIM_MAX_RANGE: f32 = 40.0;
+/// First-person camera elevation above feet (matches soldier eye line under TARGET_HEIGHT = 1.05).
+pub const FIRST_PERSON_EYE_HEIGHT: f32 = 0.94;
+/// Exponential transition rate (1/s) when toggling between first and third person.
+pub const MODE_BLEND_SPEED: f32 = 12.0;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CameraMode {
+    #[default]
+    ThirdPerson = 0,
+    FirstPerson = 1,
+}
+
+impl CameraMode {
+    pub fn from_u8(v: u8) -> Self {
+        if v == 1 {
+            CameraMode::FirstPerson
+        } else {
+            CameraMode::ThirdPerson
+        }
+    }
+
+    pub fn as_saved_str(self) -> &'static str {
+        match self {
+            CameraMode::ThirdPerson => "3p",
+            CameraMode::FirstPerson => "1p",
+        }
+    }
+
+    pub fn parse_saved(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1p" | "first" | "first_person" | "fps" | "1" | "true" => CameraMode::FirstPerson,
+            _ => CameraMode::ThirdPerson,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraConfig {
@@ -82,6 +118,9 @@ impl CameraConfig {
 
 #[derive(Clone, Copy, Debug)]
 pub struct CameraState {
+    pub mode: CameraMode,
+    /// Smoothly blends `0.0` (third person) <-> `1.0` (first person).
+    pub first_person_blend: f32,
     pub current_shoulder: f32,
     pub current_dist: f32,
     /// Character model yaw in right-handed Y-up convention (`local +Z` -> `(sin(yaw), 0, cos(yaw))`).
@@ -96,6 +135,8 @@ pub struct CameraState {
 impl Default for CameraState {
     fn default() -> Self {
         Self {
+            mode: CameraMode::ThirdPerson,
+            first_person_blend: 0.0,
             current_shoulder: DEFAULT_SHOULDER_OFFSET,
             current_dist: DEFAULT_DISTANCE,
             char_yaw: std::f32::consts::FRAC_PI_2, // facing +X (game angle = 0.0)
@@ -112,6 +153,17 @@ impl CameraState {
     pub fn reset(&mut self, aim_angle: f32) {
         self.initialized = false;
         self.char_yaw = aim_angle_to_model_yaw(aim_angle);
+        self.first_person_blend = if self.mode == CameraMode::FirstPerson { 1.0 } else { 0.0 };
+    }
+
+    pub fn set_mode(&mut self, mode: CameraMode) {
+        self.mode = mode;
+    }
+
+    /// Hide player's own head & body mesh in first person (shadow pass remains enabled).
+    #[inline]
+    pub fn should_hide_body(&self) -> bool {
+        self.first_person_blend > 0.72
     }
 }
 
@@ -289,24 +341,56 @@ pub fn update_third_person_camera(
     let arm_dist = damp_spring_arm(state.current_dist, max_dist, dt, state.initialized);
     state.current_dist = arm_dist;
 
-    let mut eye = [
+    let mut tp_eye = [
         pivot[0] - fwd[0] * arm_dist,
         (pivot[1] - fwd[1] * arm_dist).max(GROUND_CLEARANCE),
         pivot[2] - fwd[2] * arm_dist,
     ];
 
     // Final safety guarantee: after ground clamping, verify eye still clears nearby walls.
-    if eye[1] > pivot[1] - fwd[1] * arm_dist + 1e-4
-        && sphere_collides_world(world, eye[0], eye[1], eye[2], SPHERE_RADIUS)
+    if tp_eye[1] > pivot[1] - fwd[1] * arm_dist + 1e-4
+        && sphere_collides_world(world, tp_eye[0], tp_eye[1], tp_eye[2], SPHERE_RADIUS)
     {
-        let lift_t = sphere_cast_world(world, pivot, eye, SPHERE_RADIUS);
-        eye = [
-            pivot[0] + (eye[0] - pivot[0]) * lift_t,
-            (pivot[1] + (eye[1] - pivot[1]) * lift_t).max(GROUND_CLEARANCE),
-            pivot[2] + (eye[2] - pivot[2]) * lift_t,
+        let lift_t = sphere_cast_world(world, pivot, tp_eye, SPHERE_RADIUS);
+        tp_eye = [
+            pivot[0] + (tp_eye[0] - pivot[0]) * lift_t,
+            (pivot[1] + (tp_eye[1] - pivot[1]) * lift_t).max(GROUND_CLEARANCE),
+            pivot[2] + (tp_eye[2] - pivot[2]) * lift_t,
         ];
         state.current_dist = (arm_dist * lift_t).min(state.current_dist);
     }
+
+    // First-person eye position (centered at player eye line, pushed back/safe if touching a wall)
+    let fp_origin = [player_x, (FIRST_PERSON_EYE_HEIGHT + jump_y).max(GROUND_CLEARANCE), player_z];
+    let fp_eye = if sphere_collides_world(world, fp_origin[0], fp_origin[1], fp_origin[2], SPHERE_RADIUS * 0.75) {
+        let safe_t = sphere_cast_world(world, center, fp_origin, SPHERE_RADIUS * 0.75);
+        [
+            center[0] + (fp_origin[0] - center[0]) * safe_t,
+            (center[1] + (fp_origin[1] - center[1]) * safe_t).max(GROUND_CLEARANCE),
+            center[2] + (fp_origin[2] - center[2]) * safe_t,
+        ]
+    } else {
+        fp_origin
+    };
+
+    // Smoothly blend camera mode while preserving identical aim yaw & pitch (`fwd`, `right`)
+    let target_blend = if state.mode == CameraMode::FirstPerson { 1.0 } else { 0.0 };
+    if !state.initialized {
+        state.first_person_blend = target_blend;
+    } else {
+        let alpha = (1.0 - (-MODE_BLEND_SPEED * dt.max(0.0)).exp()).clamp(0.0, 1.0);
+        state.first_person_blend += (target_blend - state.first_person_blend) * alpha;
+        if (state.first_person_blend - target_blend).abs() < 1e-4 {
+            state.first_person_blend = target_blend;
+        }
+    }
+    let b = state.first_person_blend;
+    let s = b * b * (3.0 - 2.0 * b);
+    let eye = [
+        tp_eye[0] + (fp_eye[0] - tp_eye[0]) * s,
+        tp_eye[1] + (fp_eye[1] - tp_eye[1]) * s,
+        tp_eye[2] + (fp_eye[2] - tp_eye[2]) * s,
+    ];
 
     state.eye = eye;
     state.fwd = fwd;
@@ -660,5 +744,96 @@ mod tests {
         assert_eq!(bad.height, MAX_HEIGHT);
         assert_eq!(bad.shoulder_offset, DEFAULT_SHOULDER_OFFSET);
         assert_eq!(bad.sensitivity, MIN_SENSITIVITY);
+    }
+
+    #[test]
+    fn camera_mode_parse_and_roundtrip() {
+        assert_eq!(CameraMode::parse_saved("1p"), CameraMode::FirstPerson);
+        assert_eq!(CameraMode::parse_saved(" FIRST "), CameraMode::FirstPerson);
+        assert_eq!(CameraMode::parse_saved("1"), CameraMode::FirstPerson);
+        assert_eq!(CameraMode::parse_saved("true"), CameraMode::FirstPerson);
+        assert_eq!(CameraMode::parse_saved("3p"), CameraMode::ThirdPerson);
+        assert_eq!(CameraMode::parse_saved("0"), CameraMode::ThirdPerson);
+        for corrupt in ["", "   ", "2", "vr", "null", "NaN"] {
+            assert_eq!(CameraMode::parse_saved(corrupt), CameraMode::ThirdPerson);
+        }
+        for m in [CameraMode::ThirdPerson, CameraMode::FirstPerson] {
+            assert_eq!(CameraMode::parse_saved(m.as_saved_str()), m);
+        }
+    }
+
+    #[test]
+    fn first_person_switch_preserves_yaw_pitch_hides_body_and_clears_walls() {
+        let mut world = World::new(11);
+        for z in 0..16 {
+            for x in 0..16 {
+                if let Some(t) = world.tile_mut(x, z) {
+                    t.kind = TileKind::Empty;
+                }
+            }
+        }
+        let cfg = CameraConfig::default();
+        let mut state = CameraState::default();
+        update_third_person_camera(&mut state, cfg, &world, 8.0, 8.0, 0.0, 0.4, -0.15, 0.016);
+        let tp_fwd = state.fwd;
+        let tp_right = state.right;
+        assert!(!state.should_hide_body());
+
+        // Toggle to 1P and step repeatedly
+        state.set_mode(CameraMode::FirstPerson);
+        let mut last_blend = state.first_person_blend;
+        for _ in 0..40 {
+            update_third_person_camera(&mut state, cfg, &world, 8.0, 8.0, 0.0, 0.4, -0.15, 0.016);
+            assert!(state.first_person_blend >= last_blend - 1e-5);
+            last_blend = state.first_person_blend;
+            for i in 0..3 {
+                assert!((state.fwd[i] - tp_fwd[i]).abs() < 1e-5);
+                assert!((state.right[i] - tp_right[i]).abs() < 1e-5);
+            }
+        }
+        assert!(state.should_hide_body());
+        assert!((state.eye[1] - FIRST_PERSON_EYE_HEIGHT).abs() < 1e-3);
+
+        // Toggle back to 3P repeatedly without NaN/crash
+        for _ in 0..6 {
+            state.set_mode(CameraMode::ThirdPerson);
+            update_third_person_camera(&mut state, cfg, &world, 8.0, 8.0, 0.0, 0.4, -0.15, 0.016);
+            state.set_mode(CameraMode::FirstPerson);
+            update_third_person_camera(&mut state, cfg, &world, 8.0, 8.0, 0.0, 0.4, -0.15, 0.016);
+            assert!(state.eye[0].is_finite() && state.eye[1].is_finite() && state.eye[2].is_finite());
+        }
+    }
+
+    #[test]
+    fn aim_direction_matches_target_in_both_camera_modes() {
+        let mut world = World::new(12);
+        for z in 0..24 {
+            for x in 0..24 {
+                if let Some(t) = world.tile_mut(x, z) {
+                    t.kind = TileKind::Empty;
+                }
+            }
+        }
+        let cfg = CameraConfig::default();
+
+        // 3P aim converges onto enemy sitting under the shoulder-offset 3P crosshair
+        let mut tp = CameraState::default();
+        update_third_person_camera(&mut tp, cfg, &world, 6.0, 8.0, 0.0, 0.0, 0.0, 0.016);
+        let tp_enemies = vec![Enemy::new(crate::entities::EnemyKind::Imp, 14.0, tp.eye[2], 1.0)];
+        let tp_target = compute_crosshair_aim_target(tp.eye, tp.fwd, 6.0, 8.0, &world, &tp_enemies, &[], AIM_MAX_RANGE);
+        let tp_aim = compute_muzzle_aim_angle(6.0, 8.0, tp_target, 0.0);
+        assert!(tp_target[0] < 14.5, "3P crosshair should hit enemy, got {tp_target:?}");
+        assert!((tp_aim - (tp_target[2] - 8.0).atan2(tp_target[0] - 6.0)).abs() < 1e-4);
+
+        // 1P aim converges onto enemy sitting under the centered 1P crosshair
+        let mut fp = CameraState::default();
+        fp.set_mode(CameraMode::FirstPerson);
+        update_third_person_camera(&mut fp, cfg, &world, 6.0, 8.0, 0.0, 0.0, 0.0, 0.016);
+        let fp_enemies = vec![Enemy::new(crate::entities::EnemyKind::Imp, 14.0, fp.eye[2], 1.0)];
+        let fp_target = compute_crosshair_aim_target(fp.eye, fp.fwd, 6.0, 8.0, &world, &fp_enemies, &[], AIM_MAX_RANGE);
+        let fp_aim = compute_muzzle_aim_angle(6.0, 8.0, fp_target, 0.0);
+        assert!(fp_target[0] < 14.5, "1P crosshair should hit enemy, got {fp_target:?}");
+        assert!(fp_aim.abs() < 1e-3, "1P aim should be dead center, got {fp_aim}");
+        assert!((tp.fwd[0] - fp.fwd[0]).abs() < 1e-5 && (tp.fwd[1] - fp.fwd[1]).abs() < 1e-5);
     }
 }

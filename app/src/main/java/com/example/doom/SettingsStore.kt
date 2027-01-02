@@ -117,4 +117,31 @@ object SettingsStore {
             Log.w("DOOM-SETTINGS", "Failed to save camera settings", t)
         }
     }
+
+    private const val KEY_CAM_MODE = "camera_mode"
+
+    fun loadCameraMode(context: Context): Int {
+        return try {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.all[KEY_CAM_MODE]?.toString().orEmpty()
+            val parsed = NativeBridge.nativeParseCameraMode(raw)
+            if (parsed == 1) 1 else 0
+        } catch (t: Throwable) {
+            Log.w("DOOM-SETTINGS", "Corrupt camera_mode setting; resetting to 3P", t)
+            saveCameraMode(context, 0)
+            0
+        }
+    }
+
+    fun saveCameraMode(context: Context, mode: Int) {
+        val label = if (mode == 1) "1p" else "3p"
+        try {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_CAM_MODE, label)
+                .apply()
+        } catch (t: Throwable) {
+            Log.w("DOOM-SETTINGS", "Failed to save camera_mode setting", t)
+        }
+    }
 }

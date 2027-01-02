@@ -23,7 +23,7 @@ class TouchControlsView(
 ) : View(context) {
 
     private enum class BtnId {
-        FIRE, JUMP, DASH, SPRINT, W1, W2, W3, W4, MAP, PAUSE, START_RESTART, RESUME, SFX, QUALITY, PERF, MAT_VIEW, SHADOW, FPS_CAP, CAM, TEST_CRASH
+        FIRE, JUMP, DASH, SPRINT, W1, W2, W3, W4, MAP, PAUSE, START_RESTART, RESUME, SFX, QUALITY, PERF, MAT_VIEW, SHADOW, FPS_CAP, CAM, CAM_MODE, TEST_CRASH
     }
 
     private data class TouchBtn(
@@ -53,6 +53,7 @@ class TouchControlsView(
         TouchBtn(BtnId.SHADOW, "S:ON"),
         TouchBtn(BtnId.FPS_CAP, "60F"),
         TouchBtn(BtnId.CAM, "CAM"),
+        TouchBtn(BtnId.CAM_MODE, "3P"),
         TouchBtn(BtnId.START_RESTART, "START"),
         TouchBtn(BtnId.RESUME, "PLAY")
     ).apply {
@@ -65,6 +66,7 @@ class TouchControlsView(
     var onQualityChanged: ((Int) -> Unit)? = null
     var onFpsCapToggled: ((Boolean) -> Unit)? = null
     var onCameraConfigChanged: ((distance: Float, height: Float, sensitivity: Float) -> Unit)? = null
+    var onCameraModeToggled: ((Int) -> Unit)? = null
 
     private var mode: Int = NativeBridge.MODE_TITLE
     private var selectedWeapon: Int = 1
@@ -75,6 +77,8 @@ class TouchControlsView(
     private var shadowMode: Int = 0 // 0=ON, 1=CSC, 2=OFF
     private var perfEnabled: Boolean = false
     private var camPanelOpen: Boolean = false
+    private var cameraMode: Int = 0 // 0=3P, 1=1P
+    private var fpRecoilKick: Float = 0f
     private var camDistance: Float = SettingsStore.DEFAULT_CAM_DISTANCE
     private var camHeight: Float = SettingsStore.DEFAULT_CAM_HEIGHT
     private var camSensitivity: Float = SettingsStore.DEFAULT_CAM_SENSITIVITY
@@ -98,6 +102,12 @@ class TouchControlsView(
         camDistance = distance.coerceIn(1.2f, 4.5f)
         camHeight = height.coerceIn(0.55f, 1.80f)
         camSensitivity = sensitivity.coerceIn(0.25f, 2.50f)
+        invalidate()
+    }
+
+    fun setInitialCameraMode(mode: Int) {
+        cameraMode = if (mode == 1) 1 else 0
+        btn(BtnId.CAM_MODE).activeHighlight = (cameraMode == 1)
         invalidate()
     }
 
@@ -249,11 +259,12 @@ class TouchControlsView(
         btn(BtnId.SHADOW).rect.set(m + (utilW + gap) * 4, topY + 42f * density, m + utilW * 5 + gap * 4, topY + 42f * density + utilH)
         btn(BtnId.FPS_CAP).rect.set(m + (utilW + gap) * 5, topY + 42f * density, m + utilW * 6 + gap * 5, topY + 42f * density + utilH)
         btn(BtnId.CAM).rect.set(m + utilW + gap, topY + 80f * density, m + utilW * 2 + gap, topY + 80f * density + utilH)
+        btn(BtnId.CAM_MODE).rect.set(m + (utilW + gap) * 2, topY + 80f * density, m + utilW * 3 + gap * 2, topY + 80f * density + utilH)
 
         // Compact translucent Camera Settings panel (shown when CAM is toggled on)
         val panelW = 246f * density
         val panelH = 128f * density
-        val panelLeft = m + utilW * 2 + gap * 2
+        val panelLeft = m + (utilW + gap) * 3
         val panelTop = topY + 80f * density
         camPanelRect.set(
             panelLeft.coerceAtMost(wf - m - panelW),
@@ -306,10 +317,10 @@ class TouchControlsView(
     }
 
     private fun isVisible(id: BtnId): Boolean = when (mode) {
-        NativeBridge.MODE_TITLE -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.CAM || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
-        NativeBridge.MODE_GAME_OVER -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.CAM || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
-        NativeBridge.MODE_PAUSED -> id == BtnId.RESUME || id == BtnId.START_RESTART || id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.CAM || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
-        NativeBridge.MODE_WORLD_MAP -> id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.CAM || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH) || id == BtnId.START_RESTART
+        NativeBridge.MODE_TITLE -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.CAM || id == BtnId.CAM_MODE || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
+        NativeBridge.MODE_GAME_OVER -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.CAM || id == BtnId.CAM_MODE || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
+        NativeBridge.MODE_PAUSED -> id == BtnId.RESUME || id == BtnId.START_RESTART || id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.CAM || id == BtnId.CAM_MODE || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
+        NativeBridge.MODE_WORLD_MAP -> id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.CAM || id == BtnId.CAM_MODE || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH) || id == BtnId.START_RESTART
         else -> id != BtnId.RESUME
     }
 
@@ -326,6 +337,7 @@ class TouchControlsView(
             else -> "Q:MED"
         }
         BtnId.FPS_CAP -> if (fpsCap30) "30F" else "60F"
+        BtnId.CAM_MODE -> if (cameraMode == 1) "1P" else "3P"
         BtnId.MAT_VIEW -> when (materialView) {
             1 -> "M:CLR"
             2 -> "M:NRM"
@@ -537,6 +549,12 @@ class TouchControlsView(
                 camPanelOpen = !camPanelOpen
                 btn(BtnId.CAM).activeHighlight = camPanelOpen
             }
+            BtnId.CAM_MODE -> {
+                cameraMode = if (cameraMode == 1) 0 else 1
+                btn(BtnId.CAM_MODE).activeHighlight = (cameraMode == 1)
+                NativeBridge.nativeSetCameraMode(cameraMode)
+                onCameraModeToggled?.invoke(cameraMode)
+            }
             BtnId.PERF -> {
                 perfEnabled = !perfEnabled
                 btn(BtnId.PERF).activeHighlight = perfEnabled
@@ -650,8 +668,47 @@ class TouchControlsView(
             }
         }
 
-        // Draw virtual joystick & crosshair only during active gameplay
+        // Draw virtual joystick, crosshair & optional 1P placeholder weapon only during active gameplay
         if (mode == NativeBridge.MODE_PLAYING) {
+            if (cameraMode == 1) {
+                val firing = btn(BtnId.FIRE).pressed
+                val targetKick = if (firing) 1f else 0f
+                fpRecoilKick += (targetKick - fpRecoilKick) * 0.35f
+                val kickY = fpRecoilKick * 12f * density
+                val wcx = width * 0.56f
+                val wby = height.toFloat() + kickY
+                val bodyW = 64f * density
+                val barrelW = 28f * density
+                val bodyH = 128f * density
+                // Receiver / grip
+                fillPaint.color = Color.argb(235, 38, 42, 48)
+                canvas.drawRoundRect(
+                    wcx - bodyW * 0.5f, wby - bodyH * 0.65f,
+                    wcx + bodyW * 0.5f, wby + 8f * density,
+                    6f * density, 6f * density, fillPaint
+                )
+                // Barrel pointing toward crosshair center
+                fillPaint.color = Color.argb(245, 62, 68, 76)
+                canvas.drawRoundRect(
+                    wcx - barrelW * 0.5f - 8f * density, wby - bodyH * 1.18f,
+                    wcx + barrelW * 0.5f - 8f * density, wby - bodyH * 0.50f,
+                    4f * density, 4f * density, fillPaint
+                )
+                strokePaint.color = Color.argb(180, 140, 150, 165)
+                canvas.drawRoundRect(
+                    wcx - barrelW * 0.5f - 8f * density, wby - bodyH * 1.18f,
+                    wcx + barrelW * 0.5f - 8f * density, wby - bodyH * 0.50f,
+                    4f * density, 4f * density, strokePaint
+                )
+                if (firing) {
+                    fillPaint.color = Color.argb(210, 255, 196, 72)
+                    canvas.drawCircle(wcx - 8f * density, wby - bodyH * 1.24f, 18f * density, fillPaint)
+                    postInvalidateDelayed(33L)
+                } else if (fpRecoilKick > 0.02f) {
+                    postInvalidateDelayed(33L)
+                }
+            }
+
             val cx = width * 0.5f
             val cy = height * 0.5f
             val arm = 8f * density

@@ -78,6 +78,8 @@ object NativeBridge {
     external fun nativeUploadCharacter(glbData: ByteArray, texData: ByteArray): String
     external fun nativeSetCharacterPlaceholder(reason: String)
     external fun nativeSetCameraConfig(distance: Float, height: Float, sensitivity: Float)
+    external fun nativeSetCameraMode(mode: Int)
+    external fun nativeParseCameraMode(raw: String): Int
     external fun nativeTakeLastPanic(): String
     external fun nativeGetHudStats(): String
 }

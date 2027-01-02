@@ -1895,6 +1895,11 @@ impl CharacterRenderer {
         }
         draws
     }
+
+    #[inline]
+    pub fn triangle_count(&self) -> u32 {
+        self.total_index_count / 3
+    }
 }
 
 #[cfg(test)]

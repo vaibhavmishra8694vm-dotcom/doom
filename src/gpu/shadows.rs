@@ -202,6 +202,7 @@ pub struct ShadowSystem {
     pub spec: CascadeSpec,
     pub available: bool,
     pub mode: ShadowMode,
+    last_light_vps: [Mat4; MAX_CASCADES],
 }
 
 impl Drop for ShadowSystem {
@@ -316,6 +317,7 @@ impl ShadowSystem {
                 spec: safe_spec,
                 available: false,
                 mode: ShadowMode::On,
+                last_light_vps: [Mat4::identity(); MAX_CASCADES],
             };
         };
 
@@ -427,6 +429,7 @@ impl ShadowSystem {
                 spec: safe_spec,
                 available: false,
                 mode: ShadowMode::On,
+                last_light_vps: [Mat4::identity(); MAX_CASCADES],
             };
         }
 
@@ -453,6 +456,7 @@ impl ShadowSystem {
             spec: safe_spec,
             available: ok,
             mode: ShadowMode::On,
+                last_light_vps: [Mat4::identity(); MAX_CASCADES],
         }
     }
 
@@ -561,7 +565,7 @@ impl ShadowSystem {
     /// Update cascade uniforms and return the active pipeline + view slice for rendering.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         cam_eye: Vec3,
         cam_fwd: Vec3,
@@ -593,6 +597,7 @@ impl ShadowSystem {
                 self.spec.resolution,
             );
             mats[i] = m.0;
+            self.last_light_vps[i] = m;
             let vp_u = LightVpUniform { mat: m.0 };
             queue.write_buffer(&self.cascade_vp_bufs[i], 0, bytemuck::bytes_of(&vp_u));
             prev_near = far;
@@ -631,6 +636,11 @@ impl ShadowSystem {
 
     pub fn cascade_pass_info(&self, idx: usize) -> (&wgpu::TextureView, &wgpu::BindGroup) {
         (&self.cascade_views[idx], &self.cascade_vp_bgs[idx])
+    }
+
+    #[inline]
+    pub fn cascade_vp(&self, idx: usize) -> Mat4 {
+        self.last_light_vps[idx.min(MAX_CASCADES - 1)]
     }
 }
 

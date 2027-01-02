@@ -21,7 +21,7 @@ class DoomGameView(
     initialCamMode: Int = 0,
     private val onModeChanged: (Int) -> Unit,
     private val onHudUpdate: (String) -> Unit,
-    private val onPerfUpdate: (fps: Int, avgMs: Float, worstMs: Float, javaMb: Int, nativeMb: Int, drawCalls: Int) -> Unit,
+    private val onPerfUpdate: (fps: Int, avgMs: Float, worstMs: Float, javaMb: Int, nativeMb: Int, drawCalls: Int, triangles: Int) -> Unit,
     private val onRustPanic: (String) -> Unit
 ) : SurfaceView(context), SurfaceHolder.Callback {
 
@@ -178,12 +178,13 @@ class DoomGameView(
                     val javaMb = ((rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)).toInt()
                     val nativeMb = (Debug.getNativeHeapAllocatedSize() / (1024L * 1024L)).toInt()
                     val drawCalls = NativeBridge.nativeGetDrawCalls()
+                    val triangles = NativeBridge.nativeGetTriangles()
 
                     perfFrames = 0
                     frameSumNs = 0L
                     frameWorstNs = 0L
                     perfStartNs = System.nanoTime()
-                    post { onPerfUpdate(fps, avgMs, worstMs, javaMb, nativeMb, drawCalls) }
+                    post { onPerfUpdate(fps, avgMs, worstMs, javaMb, nativeMb, drawCalls, triangles) }
                 }
             } else {
                 // Keep window counters clean so enabling overlay starts fresh

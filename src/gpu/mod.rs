@@ -28,10 +28,10 @@ use crate::game::Game;
 use crate::types::ScreenMode;
 use character::CharacterRenderer;
 use ibl::{biome_exposure, biome_index, biome_sun_color, biome_sun_dir, srgb_u32_to_linear, IblSet};
-use mat4::{Mat4, Vec3};
+use mat4::{select_lod_with_hysteresis, Frustum, Mat4, Vec3};
 use mesh::{
-    build_chunk_mesh_lod, build_dynamic_mesh, build_instanced_rooftop_unit_mesh, BuildingInstance,
-    Vertex, BUILDING_LOD_DIST,
+    build_chunk_mesh_lod, build_dynamic_mesh_culled, build_instanced_rooftop_unit_mesh,
+    BuildingInstance, CullContext, Vertex, BUILDING_LOD_DIST, BUILDING_LOD_HYSTERESIS,
 };
 use pbr::{MaterialTextureSet, MaterialView, RawTextureSource};
 use shadows::{ShadowMode, ShadowSystem};
@@ -221,6 +221,26 @@ pub fn chunk_within_draw_distance(cx: i32, cy: i32, cam_x: f32, cam_z: f32, max_
     dx * dx + dz * dz <= max_dist * max_dist
 }
 
+/// Returns shortest horizontal distance from chunk `(cx, cy)` bounds to `(cam_x, cam_z)`.
+#[inline]
+pub fn chunk_dist_to_cam(cx: i32, cy: i32, cam_x: f32, cam_z: f32) -> f32 {
+    let cs = crate::world::CHUNK_SIZE as f32;
+    let min_x = (cx as f32) * cs;
+    let min_z = (cy as f32) * cs;
+    let near_x = cam_x.clamp(min_x, min_x + cs);
+    let near_z = cam_z.clamp(min_z, min_z + cs);
+    (near_x - cam_x).hypot(near_z - cam_z)
+}
+
+/// Conservative world-space AABB for chunk `(cx, cy)` including tallest buildings/hills.
+#[inline]
+pub fn chunk_aabb(cx: i32, cy: i32) -> ([f32; 3], [f32; 3]) {
+    let cs = crate::world::CHUNK_SIZE as f32;
+    let min_x = (cx as f32) * cs;
+    let min_z = (cy as f32) * cs;
+    ([min_x - 0.15, -0.5, min_z - 0.15], [min_x + cs + 0.15, 5.5, min_z + cs + 0.15])
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct GlobalsUniform {
@@ -255,6 +275,7 @@ struct GpuChunk {
     lod1_index_buf: wgpu::Buffer,
     lod1_index_count: u32,
     instances: Vec<BuildingInstance>,
+    last_lod: u8,
 }
 
 struct DepthTarget {
@@ -473,6 +494,7 @@ pub struct GpuRenderer {
     dyn_index_cap: usize,
     backend: wgpu::Backend,
     last_draw_calls: u32,
+    last_triangles: u32,
 }
 
 impl GpuRenderer {
@@ -1134,6 +1156,7 @@ impl GpuRenderer {
             dyn_index_cap: 0,
             backend,
             last_draw_calls: 0,
+            last_triangles: 0,
         })
     }
 
@@ -1404,6 +1427,10 @@ impl GpuRenderer {
         self.last_draw_calls
     }
 
+    pub fn last_triangles(&self) -> u32 {
+        self.last_triangles
+    }
+
     pub fn material_view(&self) -> MaterialView {
         self.material_view
     }
@@ -1633,13 +1660,14 @@ impl GpuRenderer {
                     lod1_index_buf,
                     lod1_index_count: i1.len() as u32,
                     instances,
+                    last_lod: 0,
                 },
             );
         }
     }
 
-    fn sync_dynamic(&mut self, game: &Game) {
-        build_dynamic_mesh(game, &mut self.dyn_verts, &mut self.dyn_indices);
+    fn sync_dynamic(&mut self, game: &Game, cull: Option<&CullContext>) {
+        build_dynamic_mesh_culled(game, cull, &mut self.dyn_verts, &mut self.dyn_indices);
         if self.dyn_indices.is_empty() {
             return;
         }
@@ -1684,7 +1712,6 @@ impl GpuRenderer {
 
         set_diag_ctx(&self.diag, format!("render:sync_meshes(q={})", self.quality.short_name()));
         self.sync_chunks(game);
-        self.sync_dynamic(game);
 
         let spec = self.quality.spec();
         let (scene_w, scene_h) = self.scene_size;
@@ -1724,6 +1751,7 @@ impl GpuRenderer {
         let proj = Mat4::perspective_rh_zo(68.0_f32.to_radians(), aspect, 0.12, spec.draw_distance);
         let vp = proj.mul(view);
         let inv_vp = vp.inverse();
+        let cam_frustum = Frustum::from_vp(vp);
 
         let biome = game.world.biome_at(cam_x, cam_z);
         let fog_lin = srgb_u32_to_linear(biome.fog_color());
@@ -1764,14 +1792,27 @@ impl GpuRenderer {
         self.queue
             .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
-        // Gather visible near-LOD rooftop unit instances into a single GPU buffer.
+        // Update chunk LOD states with hysteresis and gather frustum-visible rooftop HVAC instances.
         let cull_dist_pre = spec.draw_distance + 8.0;
         self.visible_rooftop_instances.clear();
-        for (&(cx, cy), chunk) in &self.chunks {
-            if !chunk.instances.is_empty()
-                && chunk_within_draw_distance(cx, cy, cam_x, cam_z, cull_dist_pre.min(BUILDING_LOD_DIST))
-            {
-                self.visible_rooftop_instances.extend_from_slice(&chunk.instances);
+        for (&(cx, cy), chunk) in &mut self.chunks {
+            let d = chunk_dist_to_cam(cx, cy, cam_x, cam_z);
+            chunk.last_lod = select_lod_with_hysteresis(
+                chunk.last_lod,
+                d,
+                BUILDING_LOD_DIST,
+                BUILDING_LOD_HYSTERESIS,
+            );
+            if chunk.last_lod == 0 && !chunk.instances.is_empty() && d <= cull_dist_pre {
+                let (cmin, cmax) = chunk_aabb(cx, cy);
+                if cam_frustum.intersects_aabb(cmin, cmax) {
+                    for inst in &chunk.instances {
+                        let p = [inst.pos_scale[0], inst.pos_scale[1] + 0.12, inst.pos_scale[2]];
+                        if cam_frustum.intersects_sphere(p, 0.55 * inst.pos_scale[3]) {
+                            self.visible_rooftop_instances.push(*inst);
+                        }
+                    }
+                }
             }
         }
         let rooftop_inst_count = self.visible_rooftop_instances.len() as u32;
@@ -1864,6 +1905,19 @@ impl GpuRenderer {
                 game.camera_state.char_yaw,
             );
 
+            let outer_shadow_frustum = if render_shadows && self.shadows.spec.count > 0 {
+                Some(Frustum::from_vp(self.shadows.cascade_vp(self.shadows.spec.count - 1)))
+            } else {
+                None
+            };
+            let cull_ctx = CullContext {
+                cam_frustum,
+                shadow_frustum: outer_shadow_frustum,
+                max_dist: spec.draw_distance,
+            };
+            set_diag_ctx(&diag, "render:sync_dynamic");
+            self.sync_dynamic(game, Some(&cull_ctx));
+
             let ibl_bg = &self.ibl.biome_groups[biome_index(biome)];
             let depth_view = match self.depth_target.as_ref() {
                 Some(dt) => &dt.view,
@@ -1871,12 +1925,15 @@ impl GpuRenderer {
             };
             let cull_dist = spec.draw_distance + 8.0;
             let mut draw_calls: u32 = 0;
+            let mut triangles: u32 = 0;
 
-            // 0. Cascaded directional sun/moon shadow depth passes (buildings, doors, props, barrels, trees, enemies, player char)
+            // 0. Cascaded directional sun/moon shadow depth passes (culled by light frustum so
+            //    off-screen casters whose shadows are still visible are NEVER culled).
             if render_shadows {
                 if let Some(shadow_pipe) = self.shadows.pipeline() {
                     let sres = self.shadows.spec.resolution;
                     for ci in 0..self.shadows.spec.count {
+                        let shadow_frustum = Frustum::from_vp(self.shadows.cascade_vp(ci));
                         set_diag_ctx(&diag, format!("render:shadow-cascade-{ci}({sres}x{sres}):begin"));
                         let (layer_view, vp_bg) = self.shadows.cascade_pass_info(ci);
                         let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1901,14 +1958,20 @@ impl GpuRenderer {
                             if !chunk_within_draw_distance(cx, cy, cam_x, cam_z, cull_dist) {
                                 continue;
                             }
-                            if chunk_within_draw_distance(cx, cy, cam_x, cam_z, BUILDING_LOD_DIST) {
+                            let (cmin, cmax) = chunk_aabb(cx, cy);
+                            if !shadow_frustum.intersects_aabb(cmin, cmax) {
+                                continue;
+                            }
+                            if chunk.last_lod == 0 {
                                 spass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
                                 spass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                                 spass.draw_indexed(0..chunk.index_count, 0, 0..1);
+                                triangles += chunk.index_count / 3;
                             } else {
                                 spass.set_vertex_buffer(0, chunk.lod1_vertex_buf.slice(..));
                                 spass.set_index_buffer(chunk.lod1_index_buf.slice(..), wgpu::IndexFormat::Uint32);
                                 spass.draw_indexed(0..chunk.lod1_index_count, 0, 0..1);
+                                triangles += chunk.lod1_index_count / 3;
                             }
                             draw_calls += 1;
                         }
@@ -1919,11 +1982,13 @@ impl GpuRenderer {
                                 spass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                                 spass.draw_indexed(0..self.dyn_indices.len() as u32, 0, 0..1);
                                 draw_calls += 1;
+                                triangles += self.dyn_indices.len() as u32 / 3;
                             }
                         }
                         if render_char {
                             set_diag_ctx(&diag, format!("render:shadow-cascade-{ci}({sres}x{sres}):char"));
                             draw_calls += self.character.draw_shadow(&mut spass, vp_bg);
+                            triangles += self.character.triangle_count();
                         }
                     }
                 }
@@ -1977,8 +2042,9 @@ impl GpuRenderer {
                 rpass.set_bind_group(3, &self.shadows.scene_bg, &[]);
                 rpass.draw(0..3, 0..1);
                 draw_calls += 1;
+                triangles += 1;
 
-                // Real 3D scene pass
+                // Real 3D scene pass (camera frustum culled, distance culled by preset, hysteresis LOD)
                 set_diag_ctx(&diag, format!("render:hdr-scene({scene_w}x{scene_h}):chunks"));
                 rpass.set_pipeline(&self.scene_pipeline);
                 rpass.set_bind_group(0, &self.globals_bg, &[]);
@@ -1990,14 +2056,20 @@ impl GpuRenderer {
                     if !chunk_within_draw_distance(cx, cy, cam_x, cam_z, cull_dist) {
                         continue;
                     }
-                    if chunk_within_draw_distance(cx, cy, cam_x, cam_z, BUILDING_LOD_DIST) {
+                    let (cmin, cmax) = chunk_aabb(cx, cy);
+                    if !cam_frustum.intersects_aabb(cmin, cmax) {
+                        continue;
+                    }
+                    if chunk.last_lod == 0 {
                         rpass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
                         rpass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                         rpass.draw_indexed(0..chunk.index_count, 0, 0..1);
+                        triangles += chunk.index_count / 3;
                     } else {
                         rpass.set_vertex_buffer(0, chunk.lod1_vertex_buf.slice(..));
                         rpass.set_index_buffer(chunk.lod1_index_buf.slice(..), wgpu::IndexFormat::Uint32);
                         rpass.draw_indexed(0..chunk.lod1_index_count, 0, 0..1);
+                        triangles += chunk.lod1_index_count / 3;
                     }
                     draw_calls += 1;
                 }
@@ -2016,6 +2088,7 @@ impl GpuRenderer {
                         rpass.set_index_buffer(self.rooftop_ib.slice(..), wgpu::IndexFormat::Uint32);
                         rpass.draw_indexed(0..self.rooftop_index_count, 0, 0..rooftop_inst_count);
                         draw_calls += 1;
+                        triangles += (self.rooftop_index_count / 3) * rooftop_inst_count;
                         rpass.set_pipeline(&self.scene_pipeline);
                     }
                 }
@@ -2027,6 +2100,7 @@ impl GpuRenderer {
                         rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                         rpass.draw_indexed(0..self.dyn_indices.len() as u32, 0, 0..1);
                         draw_calls += 1;
+                        triangles += self.dyn_indices.len() as u32 / 3;
                     }
                 }
 
@@ -2038,9 +2112,11 @@ impl GpuRenderer {
                         ibl_bg,
                         &self.shadows.scene_bg,
                     );
+                    triangles += self.character.triangle_count();
                 }
 
                 self.last_draw_calls = draw_calls;
+                self.last_triangles = triangles;
             }
 
             // 2. Bloom (Medium/High) + Exposure + ACES Tone Mapping -> native-res Swapchain
@@ -2347,5 +2423,46 @@ mod tests {
         assert!(first.contains("shadow-cascade-2"), "lost context: {first}");
         assert!(first.contains("OOM allocating shadow map"), "wrong message: {first}");
         assert!(!first.contains("already acquired"), "secondary error overwrote first: {first}");
+    }
+
+    #[test]
+    fn lod_and_frustum_reduce_chunk_triangles_and_draws() {
+        let world = crate::world::World::new(42);
+        let spec = QualityPreset::Medium.spec();
+        let eye = Vec3::new(3.5, 1.0, 8.5);
+        let view = Mat4::look_to_rh(eye, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let proj = Mat4::perspective_rh_zo(68.0_f32.to_radians(), 16.0 / 9.0, 0.12, spec.draw_distance);
+        let fr = Frustum::from_vp(proj.mul(view));
+
+        let mut before_draws = 0u32;
+        let mut before_tris = 0u32;
+        let mut after_draws = 0u32;
+        let mut after_tris = 0u32;
+        let cull_dist = spec.draw_distance + 8.0;
+
+        for &(cx, cy) in world.chunks.keys() {
+            let (_, i0, _) = build_chunk_mesh_lod(&world, cx, cy, 0);
+            let (_, i1, _) = build_chunk_mesh_lod(&world, cx, cy, 1);
+            if chunk_within_draw_distance(cx, cy, eye.x, eye.z, cull_dist) {
+                before_draws += 1;
+                before_tris += (i0.len() / 3) as u32;
+                let (cmin, cmax) = chunk_aabb(cx, cy);
+                if fr.intersects_aabb(cmin, cmax) {
+                    let lod = select_lod_with_hysteresis(
+                        0,
+                        chunk_dist_to_cam(cx, cy, eye.x, eye.z),
+                        BUILDING_LOD_DIST,
+                        BUILDING_LOD_HYSTERESIS,
+                    );
+                    after_draws += 1;
+                    after_tris += ((if lod == 0 { i0.len() } else { i1.len() }) / 3) as u32;
+                }
+            }
+        }
+        eprintln!(
+            "STEP15_METRICS: draws {before_draws} -> {after_draws}, tris {before_tris} -> {after_tris}"
+        );
+        assert!(after_draws < before_draws, "frustum culling must drop draw calls ({before_draws} -> {after_draws})");
+        assert!(after_tris < before_tris, "culling + LOD must drop triangles ({before_tris} -> {after_tris})");
     }
 }

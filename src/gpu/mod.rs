@@ -891,16 +891,13 @@ impl GpuRenderer {
         let initial_char = {
             #[cfg(not(target_os = "android"))]
             {
-                match std::fs::read("assets/characters/character-soldier.glb") {
-                    Ok(glb) => {
-                        let tex = std::fs::read("assets/characters/Textures/colormap.png").ok();
-                        match character::load_character_glb(&glb, tex.as_deref()) {
-                            Ok(asset) => asset,
-                            Err(e) => character::placeholder_character(&e),
-                        }
-                    }
+                match std::fs::read("assets/characters/player_soldier.glb") {
+                    Ok(glb) => match character::load_character_glb(&glb, None) {
+                        Ok(asset) => asset,
+                        Err(e) => character::placeholder_character(&e),
+                    },
                     Err(e) => character::placeholder_character(&format!(
-                        "missing assets/characters/character-soldier.glb: {e}"
+                        "missing assets/characters/player_soldier.glb: {e}"
                     )),
                 }
             }

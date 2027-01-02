@@ -3,8 +3,6 @@ Cargo.lock
 *.ppm
 *.png
 !docs/*.png
-!assets/characters/Textures/*.png
-!app/src/main/assets/characters/Textures/*.png
 .DS_Store
 
 # Android / Gradle build outputs (keep gradlew & gradle-wrapper.jar committed!)

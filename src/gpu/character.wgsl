@@ -1,5 +1,6 @@
-// Skinned character PBR + CSM shadow shader (shares @group(0), @group(1), @group(3) with world pass).
-// Performs GPU linear-blend skinning (4 joint influences per vertex) using a 32-joint palette.
+// Skinned multi-material character PBR + CSM shadow shader.
+// Shares @group(0) globals, @group(1) IBL, and @group(3) cascaded shadows with the world pass.
+// Performs GPU linear-blend skinning (4 joint influences per vertex) with up to 64 joints.
 
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -21,7 +22,10 @@ struct ShadowUniform {
 
 struct SkinUniform {
     model: mat4x4<f32>,
-    joints: array<mat4x4<f32>, 32>,
+    joints: array<mat4x4<f32>, 64>,
+};
+
+struct CharMaterialUniform {
     base_color: vec4<f32>,
     // x = metallic, y = roughness, z = is_placeholder (1/0), w = unused
     params: vec4<f32>,
@@ -44,8 +48,10 @@ var lut_sampler: sampler;
 @group(2) @binding(0)
 var<uniform> skin: SkinUniform;
 @group(2) @binding(1)
-var char_albedo: texture_2d<f32>;
+var<uniform> mat_u: CharMaterialUniform;
 @group(2) @binding(2)
+var char_albedo: texture_2d<f32>;
+@group(2) @binding(3)
 var char_sampler: sampler;
 
 @group(3) @binding(0)
@@ -82,10 +88,10 @@ fn compute_skin_matrix(joints: vec4<u32>, weights: vec4<f32>) -> mat4x4<f32> {
         );
     }
     let w = weights / wsum;
-    return skin.joints[min(joints.x, 31u)] * w.x
-        + skin.joints[min(joints.y, 31u)] * w.y
-        + skin.joints[min(joints.z, 31u)] * w.z
-        + skin.joints[min(joints.w, 31u)] * w.w;
+    return skin.joints[min(joints.x, 63u)] * w.x
+        + skin.joints[min(joints.y, 63u)] * w.y
+        + skin.joints[min(joints.z, 63u)] * w.z
+        + skin.joints[min(joints.w, 63u)] * w.w;
 }
 
 @vertex
@@ -161,11 +167,15 @@ fn sample_shadow_csm(world_pos: vec3<f32>, n_geo: vec3<f32>, sun_dir: vec3<f32>,
 
 @fragment
 fn fs_char(in: VsOut) -> @location(0) vec4<f32> {
-    let tex_albedo = textureSample(char_albedo, char_sampler, in.uv).rgb;
-    let albedo = tex_albedo * skin.base_color.rgb;
+    let tex_rgba = textureSample(char_albedo, char_sampler, in.uv);
+    // Discard nearly transparent eyebrow/hair alpha cards cleanly
+    if (tex_rgba.a * mat_u.base_color.a < 0.25) {
+        discard;
+    }
+    let albedo = tex_rgba.rgb * mat_u.base_color.rgb;
     let n = normalize(in.normal);
-    let metallic = clamp(skin.params.x, 0.0, 1.0);
-    let roughness = clamp(skin.params.y, 0.06, 1.0);
+    let metallic = clamp(mat_u.params.x, 0.0, 1.0);
+    let roughness = clamp(mat_u.params.y, 0.08, 1.0);
     let ao = 1.0;
 
     let mat_view = i32(globals.fog_params.z + 0.5);
@@ -190,12 +200,12 @@ fn fs_char(in: VsOut) -> @location(0) vec4<f32> {
     let f_ibl = fresnel_schlick_roughness(ndotv, f0, roughness);
     let kd = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
     let irradiance = textureSampleLevel(irradiance_map, env_sampler, n, 0.0).rgb;
-    let diffuse_ibl = irradiance * albedo * kd * ao * 0.88;
+    let diffuse_ibl = irradiance * albedo * kd * ao * 0.90;
 
     let refl = reflect(-v, n);
     let prefiltered = textureSampleLevel(prefiltered_map, env_sampler, refl, roughness * 4.0).rgb;
     let brdf = textureSampleLevel(brdf_lut, lut_sampler, vec2<f32>(ndotv, roughness), 0.0).rg;
-    let spec_ibl = prefiltered * (f0 * brdf.x + brdf.y) * 0.72;
+    let spec_ibl = prefiltered * (f0 * brdf.x + brdf.y) * 0.68;
 
     // Direct HDR directional sun/moon — ONLY this term receives shadows
     let sun = normalize(globals.sun_dir.xyz);
@@ -204,7 +214,7 @@ fn fs_char(in: VsOut) -> @location(0) vec4<f32> {
     let h = normalize(sun + v);
     let spec_pow = mix(96.0, 12.0, roughness);
     let sun_spec = pow(max(dot(n, h), 0.0), spec_pow) * f0 * ndotl * 1.4;
-    let direct = (albedo * kd * ndotl + sun_spec) * globals.sun_color.rgb * 0.48 * sh.x;
+    let direct = (albedo * kd * ndotl + sun_spec) * globals.sun_color.rgb * 0.50 * sh.x;
 
     // Dynamic muzzle flash light
     var muzzle = vec3<f32>(0.0);
@@ -220,7 +230,7 @@ fn fs_char(in: VsOut) -> @location(0) vec4<f32> {
     var rgb = diffuse_ibl + spec_ibl + direct + muzzle;
 
     // Subtle emissive rim on placeholder so missing/failed loads are unmistakably marked
-    if (skin.params.z > 0.5) {
+    if (mat_u.params.z > 0.5) {
         rgb += vec3<f32>(0.55, 0.08, 0.45);
     }
 

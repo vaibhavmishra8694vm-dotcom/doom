@@ -75,6 +75,9 @@ object NativeBridge {
     external fun nativeGetMaterialView(): Int
     external fun nativeSetShadowMode(mode: Int)
     external fun nativeGetShadowMode(): Int
+    external fun nativeUploadCharacter(glbData: ByteArray, texData: ByteArray): String
+    external fun nativeSetCharacterPlaceholder(reason: String)
+    external fun nativePlaceCharacter()
     external fun nativeTakeLastPanic(): String
     external fun nativeGetHudStats(): String
 }

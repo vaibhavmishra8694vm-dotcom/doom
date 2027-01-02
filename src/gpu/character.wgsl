@@ -1,0 +1,242 @@
+// Skinned character PBR + CSM shadow shader (shares @group(0), @group(1), @group(3) with world pass).
+// Performs GPU linear-blend skinning (4 joint influences per vertex) using a 32-joint palette.
+
+struct Globals {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    fog_color: vec4<f32>,
+    fog_params: vec4<f32>,   // x = start, y = end, z = material_view (0..4)
+    muzzle_light: vec4<f32>, // xyz = world pos, w = intensity
+    muzzle_color: vec4<f32>, // rgb = linear color
+};
+
+struct ShadowUniform {
+    light_vp: array<mat4x4<f32>, 3>,
+    splits: vec4<f32>,
+    params: vec4<f32>, // x = count, y = resolution, z = enabled, w = show_cascades
+};
+
+struct SkinUniform {
+    model: mat4x4<f32>,
+    joints: array<mat4x4<f32>, 32>,
+    base_color: vec4<f32>,
+    // x = metallic, y = roughness, z = is_placeholder (1/0), w = unused
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> globals: Globals;
+
+@group(1) @binding(0)
+var irradiance_map: texture_cube<f32>;
+@group(1) @binding(1)
+var prefiltered_map: texture_cube<f32>;
+@group(1) @binding(2)
+var brdf_lut: texture_2d<f32>;
+@group(1) @binding(3)
+var env_sampler: sampler;
+@group(1) @binding(4)
+var lut_sampler: sampler;
+
+@group(2) @binding(0)
+var<uniform> skin: SkinUniform;
+@group(2) @binding(1)
+var char_albedo: texture_2d<f32>;
+@group(2) @binding(2)
+var char_sampler: sampler;
+
+@group(3) @binding(0)
+var<uniform> shadow: ShadowUniform;
+@group(3) @binding(1)
+var shadow_map: texture_depth_2d_array;
+@group(3) @binding(2)
+var shadow_sampler: sampler_comparison;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) joints: vec4<u32>,
+    @location(4) weights: vec4<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) view_depth: f32,
+};
+
+fn compute_skin_matrix(joints: vec4<u32>, weights: vec4<f32>) -> mat4x4<f32> {
+    let wsum = weights.x + weights.y + weights.z + weights.w;
+    if (wsum < 1e-5) {
+        return mat4x4<f32>(
+            vec4<f32>(1.0, 0.0, 0.0, 0.0),
+            vec4<f32>(0.0, 1.0, 0.0, 0.0),
+            vec4<f32>(0.0, 0.0, 1.0, 0.0),
+            vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        );
+    }
+    let w = weights / wsum;
+    return skin.joints[min(joints.x, 31u)] * w.x
+        + skin.joints[min(joints.y, 31u)] * w.y
+        + skin.joints[min(joints.z, 31u)] * w.z
+        + skin.joints[min(joints.w, 31u)] * w.w;
+}
+
+@vertex
+fn vs_char(in: VsIn) -> VsOut {
+    let s_mat = compute_skin_matrix(in.joints, in.weights);
+    let m = skin.model * s_mat;
+    let world = m * vec4<f32>(in.pos, 1.0);
+    let clip = globals.view_proj * world;
+
+    let n_ws = (m * vec4<f32>(in.normal, 0.0)).xyz;
+    var out: VsOut;
+    out.clip_pos = clip;
+    out.world_pos = world.xyz;
+    out.normal = select(vec3<f32>(0.0, 1.0, 0.0), normalize(n_ws), dot(n_ws, n_ws) > 1e-6);
+    out.uv = in.uv;
+    out.view_depth = clip.w;
+    return out;
+}
+
+fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+fn sample_shadow_csm(world_pos: vec3<f32>, n_geo: vec3<f32>, sun_dir: vec3<f32>, view_depth: f32) -> vec2<f32> {
+    if (shadow.params.z < 0.5) {
+        return vec2<f32>(1.0, -1.0);
+    }
+    let count = i32(shadow.params.x + 0.5);
+    var c_idx: i32 = 0;
+    if (count >= 2 && view_depth > shadow.splits.x) {
+        c_idx = 1;
+    }
+    if (count >= 3 && view_depth > shadow.splits.y) {
+        c_idx = 2;
+    }
+    let max_dist = shadow.splits.w;
+    if (view_depth > max_dist) {
+        return vec2<f32>(1.0, -1.0);
+    }
+
+    let ndotl_geo = clamp(dot(n_geo, sun_dir), 0.0, 1.0);
+    let cascade_scale = 1.0 + f32(c_idx) * 0.85;
+    let normal_bias = 0.018 * cascade_scale * (1.0 - ndotl_geo * 0.65);
+    let biased_pos = world_pos + n_geo * normal_bias;
+
+    var lmat = shadow.light_vp[0];
+    if (c_idx == 1) {
+        lmat = shadow.light_vp[1];
+    } else if (c_idx == 2) {
+        lmat = shadow.light_vp[2];
+    }
+
+    let lclip = lmat * vec4<f32>(biased_pos, 1.0);
+    let lndc = lclip.xyz / max(lclip.w, 1e-6);
+    let uv = vec2<f32>(lndc.x * 0.5 + 0.5, 0.5 - lndc.y * 0.5);
+    let depth = lndc.z - 0.00075;
+    if (uv.x < 0.002 || uv.x > 0.998 || uv.y < 0.002 || uv.y > 0.998 || depth < 0.0 || depth > 1.0) {
+        return vec2<f32>(1.0, -1.0);
+    }
+
+    let texel = 1.0 / max(shadow.params.y, 1.0);
+    var sum = 0.0;
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let offset = vec2<f32>(f32(dx), f32(dy)) * texel;
+            sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, c_idx, depth);
+        }
+    }
+    let raw_vis = sum * (1.0 / 9.0);
+    let fade = smoothstep(max_dist * 0.86, max_dist, view_depth);
+    return vec2<f32>(mix(raw_vis, 1.0, fade), f32(c_idx));
+}
+
+@fragment
+fn fs_char(in: VsOut) -> @location(0) vec4<f32> {
+    let tex_albedo = textureSample(char_albedo, char_sampler, in.uv).rgb;
+    let albedo = tex_albedo * skin.base_color.rgb;
+    let n = normalize(in.normal);
+    let metallic = clamp(skin.params.x, 0.0, 1.0);
+    let roughness = clamp(skin.params.y, 0.06, 1.0);
+    let ao = 1.0;
+
+    let mat_view = i32(globals.fog_params.z + 0.5);
+    if (mat_view == 1) {
+        return vec4<f32>(albedo, 1.0);
+    }
+    if (mat_view == 2) {
+        return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
+    }
+    if (mat_view == 3) {
+        return vec4<f32>(vec3<f32>(roughness), 1.0);
+    }
+    if (mat_view == 4) {
+        return vec4<f32>(vec3<f32>(ao), 1.0);
+    }
+
+    let v = normalize(globals.cam_pos.xyz - in.world_pos);
+    let ndotv = max(dot(n, v), 0.001);
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+
+    // Per-biome IBL (ambient — unaffected by directional shadows)
+    let f_ibl = fresnel_schlick_roughness(ndotv, f0, roughness);
+    let kd = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
+    let irradiance = textureSampleLevel(irradiance_map, env_sampler, n, 0.0).rgb;
+    let diffuse_ibl = irradiance * albedo * kd * ao * 0.88;
+
+    let refl = reflect(-v, n);
+    let prefiltered = textureSampleLevel(prefiltered_map, env_sampler, refl, roughness * 4.0).rgb;
+    let brdf = textureSampleLevel(brdf_lut, lut_sampler, vec2<f32>(ndotv, roughness), 0.0).rg;
+    let spec_ibl = prefiltered * (f0 * brdf.x + brdf.y) * 0.72;
+
+    // Direct HDR directional sun/moon — ONLY this term receives shadows
+    let sun = normalize(globals.sun_dir.xyz);
+    let sh = sample_shadow_csm(in.world_pos, n, sun, in.view_depth);
+    let ndotl = max(dot(n, sun), 0.0);
+    let h = normalize(sun + v);
+    let spec_pow = mix(96.0, 12.0, roughness);
+    let sun_spec = pow(max(dot(n, h), 0.0), spec_pow) * f0 * ndotl * 1.4;
+    let direct = (albedo * kd * ndotl + sun_spec) * globals.sun_color.rgb * 0.48 * sh.x;
+
+    // Dynamic muzzle flash light
+    var muzzle = vec3<f32>(0.0);
+    if (globals.muzzle_light.w > 0.01) {
+        let lv = globals.muzzle_light.xyz - in.world_pos;
+        let d2 = max(dot(lv, lv), 0.25);
+        let ldir = lv * inverseSqrt(d2);
+        let lndotl = max(dot(n, ldir), 0.0);
+        let atten = globals.muzzle_light.w / (1.0 + d2 * 0.42);
+        muzzle = albedo * globals.muzzle_color.rgb * lndotl * atten * 3.8;
+    }
+
+    var rgb = diffuse_ibl + spec_ibl + direct + muzzle;
+
+    // Subtle emissive rim on placeholder so missing/failed loads are unmistakably marked
+    if (skin.params.z > 0.5) {
+        rgb += vec3<f32>(0.55, 0.08, 0.45);
+    }
+
+    if (shadow.params.w > 0.5 && sh.y >= 0.0) {
+        let ci = i32(sh.y + 0.5);
+        var tint = vec3<f32>(0.22, 1.0, 0.35);
+        if (ci == 1) {
+            tint = vec3<f32>(1.0, 0.78, 0.18);
+        } else if (ci == 2) {
+            tint = vec3<f32>(0.20, 0.72, 1.0);
+        }
+        rgb = mix(rgb, rgb * tint * 1.5, 0.45);
+    }
+
+    let dist = distance(in.world_pos, globals.cam_pos.xyz);
+    let fog_t = clamp((dist - globals.fog_params.x) / max(globals.fog_params.y - globals.fog_params.x, 1.0), 0.0, 1.0);
+    let out_rgb = mix(rgb, globals.fog_color.rgb, fog_t * fog_t);
+    return vec4<f32>(out_rgb, 1.0);
+}

@@ -625,6 +625,10 @@ impl ShadowSystem {
         self.depth_pipeline.as_ref()
     }
 
+    pub fn depth_format(&self) -> Option<wgpu::TextureFormat> {
+        self.depth_format
+    }
+
     pub fn cascade_pass_info(&self, idx: usize) -> (&wgpu::TextureView, &wgpu::BindGroup) {
         (&self.cascade_views[idx], &self.cascade_vp_bgs[idx])
     }

@@ -24,7 +24,7 @@ default = ["desktop", "cpu-renderer"]
 cpu-renderer = []
 desktop = ["dep:minifb", "cpu-renderer"]
 wasm = ["cpu-renderer"]
-gpu-renderer = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+gpu-renderer = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:gltf", "dep:png"]
 gpu-desktop = ["gpu-renderer", "dep:winit"]
 android = ["dep:jni", "dep:ndk-sys", "dep:raw-window-handle", "gpu-renderer"]
 
@@ -36,6 +36,8 @@ raw-window-handle = { version = "0.6", optional = true }
 wgpu = { version = "24.0", optional = true }
 pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1.21", features = ["derive"], optional = true }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_texture_transform"], optional = true }
+png = { version = "0.17", optional = true }
 winit = { version = "0.30", optional = true }
 
 [profile.release]

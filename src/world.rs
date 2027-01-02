@@ -1,12 +1,52 @@
 //! Endless chunk-based open-world terrain generator with 5 biomes and POIs.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
 
 use crate::math::{fbm_2d, hash2d_f32, rgb, Rng};
 use crate::roads::RoadGraph;
 use crate::textures::{FloorTex, WallTex};
 
 pub const CHUNK_SIZE: i32 = 16;
+/// Default unload radius (chunks) beyond which chunks and their GPU buffers are freed.
+pub const CHUNK_UNLOAD_RADIUS: i32 = 4;
+/// Maximum rolling hill height (world units) outside the flat city district.
+pub const TERRAIN_HILL_HEIGHT: f32 = 2.2;
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Deterministic continuous terrain heightfield from world seed.
+/// Flat (`0.0`) inside the test city district and along all roads; smooth rolling hills outside.
+/// Identical across chunk boundaries because it evaluates pure world coordinates `(wx, wy)`.
+pub fn terrain_height_at(seed: u64, roads: &RoadGraph, wx: f32, wy: f32) -> f32 {
+    // City district box covers all 3x3 roads plus adjacent lots/spawn valley.
+    let dx = (wx - 24.5).abs() - 21.0;
+    let dy = (wy - 8.5).abs() - 21.0;
+    let out_dist = dx.max(0.0).hypot(dy.max(0.0));
+    if out_dist <= 0.0 || roads.contains_point(wx, wy, 1.5) {
+        return 0.0;
+    }
+    let blend = smoothstep(0.0, 12.0, out_dist);
+    let n = fbm_2d(wx * 0.04, wy * 0.04, seed.wrapping_add(777), 3);
+    let ridge = (n - 0.32).max(0.0) / 0.68;
+    blend * ridge * ridge * TERRAIN_HILL_HEIGHT
+}
+
+/// Outward unit normal of the procedural terrain at `(wx, wy)` via central finite differences.
+pub fn terrain_normal_at(seed: u64, roads: &RoadGraph, wx: f32, wy: f32) -> [f32; 3] {
+    let e = 0.25;
+    let hx = terrain_height_at(seed, roads, wx + e, wy) - terrain_height_at(seed, roads, wx - e, wy);
+    let hz = terrain_height_at(seed, roads, wx, wy + e) - terrain_height_at(seed, roads, wx, wy - e);
+    let nx = -hx / (2.0 * e);
+    let nz = -hz / (2.0 * e);
+    let len = (nx * nx + 1.0 + nz * nz).sqrt();
+    [nx / len, 1.0 / len, nz / len]
+}
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +270,85 @@ impl Chunk {
     }
 }
 
+/// Background thread worker that generates chunks asynchronously without stalling the render loop.
+pub struct ChunkStreamer {
+    req_tx: Option<Sender<(i32, i32)>>,
+    res_rx: Receiver<Chunk>,
+    in_flight: HashSet<(i32, i32)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ChunkStreamer {
+    pub fn spawn(seed: u64, roads: RoadGraph) -> Option<Self> {
+        let (req_tx, req_rx) = mpsc::channel::<(i32, i32)>();
+        let (res_tx, res_rx) = mpsc::channel::<Chunk>();
+        let worker = thread::Builder::new()
+            .name("doom-chunk-streamer".into())
+            .spawn(move || {
+                let gen_world = World {
+                    seed,
+                    roads,
+                    chunks: HashMap::new(),
+                    discovered: HashSet::new(),
+                    pois: Vec::new(),
+                    pending_spawns: Vec::new(),
+                    streamer: None,
+                };
+                while let Ok((cx, cy)) = req_rx.recv() {
+                    let chunk = gen_world.generate_chunk(cx, cy);
+                    if res_tx.send(chunk).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            req_tx: Some(req_tx),
+            res_rx,
+            in_flight: HashSet::new(),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn request(&mut self, key: (i32, i32)) {
+        if self.in_flight.contains(&key) {
+            return;
+        }
+        if let Some(tx) = &self.req_tx {
+            if tx.send(key).is_ok() {
+                self.in_flight.insert(key);
+            }
+        }
+    }
+
+    pub fn poll_ready(&mut self, max_count: usize) -> Vec<Chunk> {
+        let mut out = Vec::new();
+        while out.len() < max_count {
+            match self.res_rx.try_recv() {
+                Ok(chunk) => {
+                    self.in_flight.remove(&(chunk.cx, chunk.cy));
+                    out.push(chunk);
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    pub fn in_flight_len(&self) -> usize {
+        self.in_flight.len()
+    }
+}
+
+impl Drop for ChunkStreamer {
+    fn drop(&mut self) {
+        self.req_tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct World {
     pub seed: u64,
     pub roads: RoadGraph,
@@ -237,21 +356,37 @@ pub struct World {
     pub discovered: HashSet<(i32, i32)>,
     pub pois: Vec<PoiMarker>,
     pub pending_spawns: Vec<ChunkSpawn>,
+    pub streamer: Option<ChunkStreamer>,
 }
 
 impl World {
     pub fn new(seed: u64) -> Self {
+        let roads = RoadGraph::generate_test_district(seed);
+        let streamer = ChunkStreamer::spawn(seed, roads.clone());
         let mut w = Self {
             seed,
-            roads: RoadGraph::generate_test_district(seed),
+            roads,
             chunks: HashMap::new(),
             discovered: HashSet::new(),
             pois: Vec::new(),
             pending_spawns: Vec::new(),
+            streamer,
         };
         // Pre-generate spawn area so first frame is immediately rich
         w.ensure_chunks_around(8.0, 8.0, 3);
         w
+    }
+
+    /// Continuous deterministic terrain elevation at world position `(wx, wy)`.
+    #[inline]
+    pub fn terrain_height(&self, wx: f32, wy: f32) -> f32 {
+        terrain_height_at(self.seed, &self.roads, wx, wy)
+    }
+
+    /// Smooth unit terrain normal at world position `(wx, wy)`.
+    #[inline]
+    pub fn terrain_normal(&self, wx: f32, wy: f32) -> [f32; 3] {
+        terrain_normal_at(self.seed, &self.roads, wx, wy)
     }
 
     #[inline]
@@ -302,6 +437,82 @@ impl World {
                 }
             }
         }
+    }
+
+    /// Requests missing chunks around `(px, py)` on the background thread, integrates up to
+    /// `max_integrate` completed chunks, and unloads chunks beyond `unload_radius`.
+    pub fn stream_chunks_around(
+        &mut self,
+        px: f32,
+        py: f32,
+        load_radius: i32,
+        unload_radius: i32,
+        max_integrate: usize,
+    ) -> Vec<(i32, i32)> {
+        let pcx = (px.floor() as i32).div_euclid(CHUNK_SIZE);
+        let pcy = (py.floor() as i32).div_euclid(CHUNK_SIZE);
+
+        // Request missing chunks nearest-first on the background worker thread.
+        let mut missing = Vec::new();
+        for dy in -load_radius..=load_radius {
+            for dx in -load_radius..=load_radius {
+                let key = (pcx + dx, pcy + dy);
+                if dx.abs() <= 2 && dy.abs() <= 2 {
+                    self.discovered.insert(key);
+                }
+                if !self.chunks.contains_key(&key) {
+                    missing.push((dx * dx + dy * dy, key));
+                }
+            }
+        }
+        missing.sort_by_key(|(d2, _)| *d2);
+
+        if let Some(streamer) = &mut self.streamer {
+            for (_, key) in missing {
+                streamer.request(key);
+            }
+            for chunk in streamer.poll_ready(max_integrate) {
+                let key = (chunk.cx, chunk.cy);
+                if (chunk.cx - pcx).abs() <= unload_radius && (chunk.cy - pcy).abs() <= unload_radius
+                    && !self.chunks.contains_key(&key)
+                {
+                    if let Some(poi) = chunk.poi {
+                        self.pois.push(poi);
+                    }
+                    self.pending_spawns.extend_from_slice(&chunk.spawns);
+                    self.chunks.insert(key, chunk);
+                }
+            }
+        } else {
+            // Fallback (if thread spawning unavailable): synchronous capped load.
+            for (_, key) in missing.into_iter().take(max_integrate) {
+                let chunk = self.generate_chunk(key.0, key.1);
+                if let Some(poi) = chunk.poi {
+                    self.pois.push(poi);
+                }
+                self.pending_spawns.extend_from_slice(&chunk.spawns);
+                self.chunks.insert(key, chunk);
+            }
+        }
+
+        self.unload_far_chunks(px, py, unload_radius)
+    }
+
+    /// Removes loaded chunks farther than `keep_radius` from `(px, py)` and returns removed keys
+    /// so renderers can release their GPU buffers.
+    pub fn unload_far_chunks(&mut self, px: f32, py: f32, keep_radius: i32) -> Vec<(i32, i32)> {
+        let pcx = (px.floor() as i32).div_euclid(CHUNK_SIZE);
+        let pcy = (py.floor() as i32).div_euclid(CHUNK_SIZE);
+        let removed: Vec<(i32, i32)> = self
+            .chunks
+            .keys()
+            .copied()
+            .filter(|&(cx, cy)| (cx - pcx).abs() > keep_radius || (cy - pcy).abs() > keep_radius)
+            .collect();
+        for key in &removed {
+            self.chunks.remove(key);
+        }
+        removed
     }
 
     pub fn tile_at(&self, wx: i32, wy: i32) -> Tile {
@@ -854,5 +1065,66 @@ mod tests {
             }
         }
         assert!(building_tiles > 0, "district should contain building wall tiles");
+    }
+
+    #[test]
+    fn terrain_is_deterministic_flat_in_city_and_seamless_at_borders() {
+        let g = RoadGraph::generate_test_district(77);
+        // Flat inside city and along all road edges/intersections
+        assert_eq!(terrain_height_at(77, &g, 8.5, 8.5), 0.0);
+        assert_eq!(terrain_height_at(77, &g, 24.5, 8.5), 0.0);
+        assert_eq!(terrain_height_at(77, &g, 40.5, 24.5), 0.0);
+        for e in &g.edges {
+            let a = g.node(e.from).unwrap();
+            let b = g.node(e.to).unwrap();
+            assert_eq!(terrain_height_at(77, &g, (a.x + b.x) * 0.5, (a.y + b.y) * 0.5), 0.0);
+        }
+
+        // Rolling hills outside city & deterministic
+        let mut max_h = 0.0f32;
+        for iz in 0..8 {
+            for ix in 0..8 {
+                let wx = 64.0 + ix as f32 * 4.0;
+                let wy = 64.0 + iz as f32 * 4.0;
+                let h1 = terrain_height_at(77, &g, wx, wy);
+                let h2 = terrain_height_at(77, &g, wx, wy);
+                assert_eq!(h1, h2, "terrain must be deterministic");
+                assert!(h1.is_finite() && h1 >= 0.0 && h1 <= TERRAIN_HILL_HEIGHT + 1e-4);
+                max_h = max_h.max(h1);
+            }
+        }
+        assert!(max_h > 0.3, "expected hills outside the city, got max_h={max_h}");
+
+        // Seamless chunk edges: chunk (4,4) right edge x=80.0 == chunk (5,4) left edge x=80.0
+        for ly in 0..=CHUNK_SIZE {
+            let wy = (4 * CHUNK_SIZE + ly) as f32;
+            let left = terrain_height_at(77, &g, 80.0, wy);
+            let right = terrain_height_at(77, &g, 80.0, wy);
+            assert_eq!(left, right);
+        }
+    }
+
+    #[test]
+    fn background_streamer_loads_and_unloads_far_chunks() {
+        let mut world = World::new(99);
+        assert!(world.chunks.contains_key(&(0, 0)), "spawn chunk starts loaded");
+
+        // Move player far outside spawn city and let background thread deliver chunk (15, 15)
+        let target_x = 15.0 * CHUNK_SIZE as f32 + 4.0;
+        let target_y = 15.0 * CHUNK_SIZE as f32 + 4.0;
+        let mut unloaded_origin = false;
+        for _ in 0..100 {
+            let removed = world.stream_chunks_around(target_x, target_y, 1, 2, 2);
+            if removed.contains(&(0, 0)) {
+                unloaded_origin = true;
+            }
+            if world.chunks.contains_key(&(15, 15)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(unloaded_origin, "far chunk (0,0) must be unloaded");
+        assert!(!world.chunks.contains_key(&(0, 0)), "origin chunk must not remain loaded");
+        assert!(world.chunks.contains_key(&(15, 15)), "background thread must stream chunk (15,15)");
     }
 }

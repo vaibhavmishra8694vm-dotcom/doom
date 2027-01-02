@@ -407,13 +407,34 @@ pub fn build_chunk_mesh_lod(
                     }
                     let mat = floor_mat_id(tile.floor);
                     let s = UV_WORLD_SCALE;
-                    push_quad_uv(
-                        &mut verts, &mut indices,
-                        [x0, 0.0, z1], [x1, 0.0, z1], [x1, 0.0, z0], [x0, 0.0, z0],
-                        [0.0, 1.0, 0.0],
-                        [x0 * s, z1 * s], [x1 * s, z1 * s], [x1 * s, z0 * s], [x0 * s, z0 * s],
-                        col, mat,
-                    );
+                    let h00 = world.terrain_height(x0, z0);
+                    let h10 = world.terrain_height(x1, z0);
+                    let h11 = world.terrain_height(x1, z1);
+                    let h01 = world.terrain_height(x0, z1);
+                    if h00 == 0.0 && h10 == 0.0 && h11 == 0.0 && h01 == 0.0 {
+                        push_quad_uv(
+                            &mut verts, &mut indices,
+                            [x0, 0.0, z1], [x1, 0.0, z1], [x1, 0.0, z0], [x0, 0.0, z0],
+                            [0.0, 1.0, 0.0],
+                            [x0 * s, z1 * s], [x1 * s, z1 * s], [x1 * s, z0 * s], [x0 * s, z0 * s],
+                            col, mat,
+                        );
+                    } else {
+                        let p0 = [x0, h01, z1];
+                        let p1 = [x1, h11, z1];
+                        let p2 = [x1, h10, z0];
+                        let p3 = [x0, h00, z0];
+                        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                        let e2 = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+                        let n = normalize3(cross3(e1, e2));
+                        push_quad_uv(
+                            &mut verts, &mut indices,
+                            p0, p1, p2, p3,
+                            n,
+                            [x0 * s, z1 * s], [x1 * s, z1 * s], [x1 * s, z0 * s], [x0 * s, z0 * s],
+                            col, mat,
+                        );
+                    }
 
                     // Trench lip walls down to recessed lava neighbors
                     let lip_col = [0.48, 0.36, 0.32, 1.0];
@@ -949,5 +970,29 @@ mod tests {
         }
         assert!(found_building_chunk, "expected at least one building chunk where lod0 > lod1");
         assert!(total_instances > 0, "expected shared instanced rooftop HVAC units on tall buildings");
+    }
+
+    #[test]
+    fn terrain_chunk_edges_match_with_valid_normals() {
+        let mut world = World::new(77);
+        world.ensure_chunks_around(80.0, 80.0, 1);
+        let (v_left, i_left, _) = build_chunk_mesh_lod(&world, 4, 4, 0);
+        let (v_right, i_right, _) = build_chunk_mesh_lod(&world, 5, 4, 0);
+        assert_valid_outward_mesh(&v_left, &i_left, "hills chunk(4,4)");
+        assert_valid_outward_mesh(&v_right, &i_right, "hills chunk(5,4)");
+        // Border x = 80.0 must match identically across chunk (4,4) and (5,4)
+        let mut checked = 0usize;
+        for vl in &v_left {
+            if (vl.pos[0] - 80.0).abs() < 1e-4 && vl.normal[1] > 0.5 && vl.pos[1] > 0.0 {
+                let matched = v_right.iter().any(|vr| {
+                    (vr.pos[0] - 80.0).abs() < 1e-4
+                        && (vr.pos[2] - vl.pos[2]).abs() < 1e-4
+                        && (vr.pos[1] - vl.pos[1]).abs() < 1e-4
+                });
+                assert!(matched, "seam mismatch at z={} y={}", vl.pos[2], vl.pos[1]);
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "expected non-flat hill border vertices to verify seam");
     }
 }

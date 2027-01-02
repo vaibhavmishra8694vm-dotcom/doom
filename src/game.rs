@@ -257,8 +257,14 @@ impl Game {
         self.update_projectiles(dt);
         self.update_particles(dt);
 
-        // Stream new open-world chunks smoothly around player
-        self.world.ensure_chunks_around(self.player.x, self.player.y, 2);
+        // Stream new open-world chunks on a background thread and unload far ones
+        self.world.stream_chunks_around(
+            self.player.x,
+            self.player.y,
+            2,
+            crate::world::CHUNK_UNLOAD_RADIUS,
+            2,
+        );
         self.ingest_world_spawns();
 
         // Check player death

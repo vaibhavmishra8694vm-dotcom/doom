@@ -204,7 +204,7 @@ fn resolve_circle_circle(
 /// Highest walkable floor/step surface beneath the capsule footprint that is reachable
 /// from `current_z` (never snaps up onto tall roofs/walls).
 pub fn support_height_under(world: &World, props: &[Prop], x: f32, y: f32, current_z: f32) -> f32 {
-    let mut best = world.roads.curb_height_at(x, y);
+    let mut best = world.terrain_height(x, y).max(world.roads.curb_height_at(x, y));
     let reach = current_z + MAX_STEP_HEIGHT;
 
     let min_tx = (x - CAPSULE_RADIUS).floor() as i32;
@@ -365,13 +365,29 @@ pub fn step_player_capsule(
 
     let mut hit_wall = false;
     for _ in 0..steps {
-        state.x += step_dx;
-        state.y += step_dy;
+        let cur_th = world.terrain_height(state.x, state.y);
+        let nx = state.x + step_dx;
+        let ny = state.y + step_dy;
+        let next_th = world.terrain_height(nx, ny);
+        let t_norm = world.terrain_normal(nx, ny);
+        // Prevent climbing slopes steeper than MAX_SLOPE_RAD (slide along the contour instead).
+        if next_th > cur_th && !is_walkable_slope(t_norm[1]) {
+            let dot = step_dx * t_norm[0] + step_dy * t_norm[2];
+            let horiz_len2 = t_norm[0] * t_norm[0] + t_norm[2] * t_norm[2];
+            if horiz_len2 > 1e-6 {
+                state.x += step_dx - (dot / horiz_len2) * t_norm[0];
+                state.y += step_dy - (dot / horiz_len2) * t_norm[2];
+            }
+            hit_wall = true;
+        } else {
+            state.x = nx;
+            state.y = ny;
+        }
         if resolve_horizontal(world, props, &mut state.x, &mut state.y, &mut state.z) {
             hit_wall = true;
         }
 
-        // Vertical motion & landing (never falls below floor y = 0.0)
+        // Vertical motion & landing (never falls below terrain height)
         state.z += state.vz * sub_dt;
         state.vz -= gravity * sub_dt;
         let support = support_height_under(world, props, state.x, state.y, state.z);
@@ -391,8 +407,9 @@ pub fn step_player_capsule(
         state.x = 3.5;
         state.y = 8.5;
     }
-    if !state.z.is_finite() || state.z < 0.0 {
-        state.z = 0.0;
+    let min_floor = world.terrain_height(state.x, state.y);
+    if !state.z.is_finite() || state.z < min_floor {
+        state.z = min_floor;
         state.vz = 0.0;
         state.grounded = true;
     }
@@ -589,6 +606,25 @@ mod tests {
         assert!(
             d >= CAPSULE_RADIUS + crate::roads::SIGNAL_POLE_RADIUS - 1e-3,
             "clipped into signal pole: dist={d}"
+        );
+    }
+
+    #[test]
+    fn capsule_follows_terrain_elevation_outside_city() {
+        let mut world = World::new(77);
+        world.ensure_chunks_around(80.0, 80.0, 1);
+        clear_box(&mut world, 76, 76, 84, 84);
+        let start_h = world.terrain_height(80.0, 80.0);
+        let mut s = CapsuleState { x: 80.0, y: 80.0, z: start_h + 0.5, vz: 0.0, grounded: false, hit_wall: false };
+        for _ in 0..30 {
+            step_player_capsule(&world, &[], &mut s, 0.0, 0.0, 0.03, 8.5 * JUMP_WORLD_SCALE);
+        }
+        assert!(s.grounded, "capsule must land on hillside terrain");
+        let h_now = world.terrain_height(s.x, s.y);
+        assert!(
+            (s.z - h_now).abs() < 1e-3,
+            "capsule z={} should match terrain height {h_now}",
+            s.z
         );
     }
 }

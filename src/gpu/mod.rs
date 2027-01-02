@@ -1576,46 +1576,65 @@ impl GpuRenderer {
     }
 
     fn sync_chunks(&mut self, game: &Game) {
-        for &(cx, cy) in game.world.chunks.keys() {
-            if !self.chunks.contains_key(&(cx, cy)) {
-                let (verts, indices, instances) = build_chunk_mesh_lod(&game.world, cx, cy, 0);
-                if indices.is_empty() {
-                    continue;
-                }
-                let (v1, i1, _) = build_chunk_mesh_lod(&game.world, cx, cy, 1);
-                let vertex_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("doom-chunk-vb"),
-                    contents: bytemuck::cast_slice(&verts),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-                let index_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("doom-chunk-ib"),
-                    contents: bytemuck::cast_slice(&indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                });
-                let lod1_vertex_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("doom-chunk-lod1-vb"),
-                    contents: bytemuck::cast_slice(&v1),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-                let lod1_index_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("doom-chunk-lod1-ib"),
-                    contents: bytemuck::cast_slice(&i1),
-                    usage: wgpu::BufferUsages::INDEX,
-                });
-                self.chunks.insert(
-                    (cx, cy),
-                    GpuChunk {
-                        vertex_buf,
-                        index_buf,
-                        index_count: indices.len() as u32,
-                        lod1_vertex_buf,
-                        lod1_index_buf,
-                        lod1_index_count: i1.len() as u32,
-                        instances,
-                    },
-                );
+        // Free GPU vertex/index buffers for chunks unloaded from World.
+        self.chunks.retain(|k, _| game.world.chunks.contains_key(k));
+
+        // Upload at most MAX_CHUNK_UPLOADS_PER_FRAME nearest new chunks per frame to avoid stutter.
+        const MAX_CHUNK_UPLOADS_PER_FRAME: usize = 2;
+        let pcx = (game.player.x.floor() as i32).div_euclid(crate::world::CHUNK_SIZE);
+        let pcy = (game.player.y.floor() as i32).div_euclid(crate::world::CHUNK_SIZE);
+        let mut pending: Vec<(i32, (i32, i32))> = game
+            .world
+            .chunks
+            .keys()
+            .copied()
+            .filter(|k| !self.chunks.contains_key(k))
+            .map(|(cx, cy)| {
+                let dx = cx - pcx;
+                let dy = cy - pcy;
+                (dx * dx + dy * dy, (cx, cy))
+            })
+            .collect();
+        pending.sort_by_key(|(d2, _)| *d2);
+
+        for (_, (cx, cy)) in pending.into_iter().take(MAX_CHUNK_UPLOADS_PER_FRAME) {
+            let (verts, indices, instances) = build_chunk_mesh_lod(&game.world, cx, cy, 0);
+            if indices.is_empty() {
+                continue;
             }
+            let (v1, i1, _) = build_chunk_mesh_lod(&game.world, cx, cy, 1);
+            let vertex_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("doom-chunk-vb"),
+                contents: bytemuck::cast_slice(&verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let index_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("doom-chunk-ib"),
+                contents: bytemuck::cast_slice(&indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let lod1_vertex_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("doom-chunk-lod1-vb"),
+                contents: bytemuck::cast_slice(&v1),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let lod1_index_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("doom-chunk-lod1-ib"),
+                contents: bytemuck::cast_slice(&i1),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            self.chunks.insert(
+                (cx, cy),
+                GpuChunk {
+                    vertex_buf,
+                    index_buf,
+                    index_count: indices.len() as u32,
+                    lod1_vertex_buf,
+                    lod1_index_buf,
+                    lod1_index_count: i1.len() as u32,
+                    instances,
+                },
+            );
         }
     }
 

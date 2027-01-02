@@ -56,6 +56,7 @@ pub struct Player {
     pub x: f32,
     pub y: f32,
     pub angle: f32,
+    pub camera_pitch: f32, // persistent third-person orbit pitch (radians)
     pub pitch_offset: f32, // subtle look tilt / recoil kick
     pub hp: f32,
     pub max_hp: f32,
@@ -93,6 +94,7 @@ impl Player {
             x: 3.5,
             y: 8.5,
             angle: 0.0, // looking east down the spawn valley toward the archway & first portal
+            camera_pitch: crate::camera::DEFAULT_PITCH,
             pitch_offset: 0.0,
             hp: 100.0,
             max_hp: 100.0,

@@ -1196,20 +1196,6 @@ impl GpuRenderer {
             .set_asset(&self.device, &self.queue, character::placeholder_character(reason));
     }
 
-    pub fn place_character_in_front(&mut self, game: &Game) {
-        let (cam_x, cam_z, yaw) = if game.screen_mode == ScreenMode::Title {
-            let sway = (game.time * 0.28).sin() * 0.34;
-            (
-                3.6 + (game.time * 0.18).sin() * 0.4,
-                8.5 + (game.time * 0.14).cos() * 0.5,
-                sway,
-            )
-        } else {
-            (game.player.x, game.player.y, game.player.angle)
-        };
-        self.character.place_in_front(cam_x, cam_z, yaw);
-    }
-
     pub fn character_status_name(&self) -> &'static str {
         self.character.status_name()
     }
@@ -1382,30 +1368,36 @@ impl GpuRenderer {
         let spec = self.quality.spec();
         let (scene_w, scene_h) = self.scene_size;
 
-        let (cam_x, cam_z, yaw, pitch, eye_y) = if game.screen_mode == ScreenMode::Title {
-            let sway = (game.time * 0.28).sin() * 0.34;
+        let (eye, fwd, cam_x, cam_z) = if game.screen_mode == ScreenMode::Title {
+            let sway_yaw = game.player.angle + (game.time * 0.28).sin() * 0.34;
+            let mut title_state = crate::camera::CameraState::default();
+            crate::camera::update_third_person_camera(
+                &mut title_state,
+                game.camera_config,
+                &game.world,
+                game.player.x,
+                game.player.y,
+                0.0,
+                sway_yaw,
+                -0.08 + (game.time * 0.35).sin() * 0.03,
+                0.016,
+            );
             (
-                3.6 + (game.time * 0.18).sin() * 0.4,
-                8.5 + (game.time * 0.14).cos() * 0.5,
-                sway,
-                -0.06,
-                0.78 + (game.time * 0.4).sin() * 0.05,
+                Vec3::new(title_state.eye[0], title_state.eye[1], title_state.eye[2]),
+                Vec3::new(title_state.fwd[0], title_state.fwd[1], title_state.fwd[2]),
+                title_state.eye[0],
+                title_state.eye[2],
             )
         } else {
-            let p = &game.player;
-            let bob_y = p.bob_phase.sin() * p.bob_amount * 0.04;
+            let cs = &game.camera_state;
             (
-                p.x,
-                p.y,
-                p.angle,
-                (p.pitch_offset * 0.012).clamp(-0.65, 0.65),
-                0.58 + p.jump_z * 0.42 + bob_y,
+                Vec3::new(cs.eye[0], cs.eye[1], cs.eye[2]),
+                Vec3::new(cs.fwd[0], cs.fwd[1], cs.fwd[2]),
+                cs.eye[0],
+                cs.eye[2],
             )
         };
 
-        let cos_p = pitch.cos();
-        let fwd = Vec3::new(yaw.cos() * cos_p, pitch.sin(), yaw.sin() * cos_p);
-        let eye = Vec3::new(cam_x, eye_y, cam_z);
         let view = Mat4::look_to_rh(eye, fwd, Vec3::new(0.0, 1.0, 0.0));
         let aspect = (width as f32) / (height as f32);
         let proj = Mat4::perspective_rh_zo(68.0_f32.to_radians(), aspect, 0.12, spec.draw_distance);
@@ -1417,7 +1409,7 @@ impl GpuRenderer {
         let sun_dir = biome_sun_dir(biome);
         let sun_col = biome_sun_color(biome);
 
-        // Dynamic HDR muzzle flash point light gated by preset light budget
+        // Dynamic HDR muzzle flash point light positioned near the player character's weapon
         let muzzle_intensity = if spec.max_dynamic_lights > 0 && game.screen_mode == ScreenMode::Playing {
             game.player.muzzle_flash * 1.8
         } else {
@@ -1427,6 +1419,10 @@ impl GpuRenderer {
             WeaponKind::Plasma => [0.25, 1.2, 2.2, 1.0],
             _ => [2.2, 1.05, 0.32, 1.0],
         };
+        let p_yaw = game.player.angle;
+        let muzzle_x = game.player.x + p_yaw.cos() * 0.62;
+        let muzzle_y = 0.62 + game.player.jump_z * 0.42;
+        let muzzle_z = game.player.y + p_yaw.sin() * 0.62;
 
         let globals = GlobalsUniform {
             view_proj: vp.0,
@@ -1436,12 +1432,7 @@ impl GpuRenderer {
             sun_color: [sun_col[0], sun_col[1], sun_col[2], 1.0],
             fog_color: [fog_lin[0], fog_lin[1], fog_lin[2], 1.0],
             fog_params: [spec.fog_start, spec.fog_end, self.material_view as u8 as f32, 0.0],
-            muzzle_light: [
-                eye.x + fwd.x * 0.65,
-                eye.y - 0.12,
-                eye.z + fwd.z * 0.65,
-                muzzle_intensity,
-            ],
+            muzzle_light: [muzzle_x, muzzle_y, muzzle_z, muzzle_intensity],
             muzzle_color: muzzle_col,
         };
         self.queue
@@ -1487,6 +1478,12 @@ impl GpuRenderer {
             self.material_view == MaterialView::Final,
         );
 
+        self.character.set_pose(
+            game.player.x,
+            game.player.jump_z * 0.42,
+            game.player.y,
+            game.camera_state.char_yaw,
+        );
         let render_char = self.character.prepare(&self.queue, game.time);
 
         let ibl_bg = &self.ibl.biome_groups[biome_index(biome)];

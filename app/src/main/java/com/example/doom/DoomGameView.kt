@@ -15,6 +15,9 @@ class DoomGameView(
     private val audio: DoomAudio,
     initialQuality: Int = 1,
     initialFpsCap30: Boolean = false,
+    private val initialCamDist: Float = SettingsStore.DEFAULT_CAM_DISTANCE,
+    private val initialCamHeight: Float = SettingsStore.DEFAULT_CAM_HEIGHT,
+    private val initialCamSens: Float = SettingsStore.DEFAULT_CAM_SENSITIVITY,
     private val onModeChanged: (Int) -> Unit,
     private val onHudUpdate: (String) -> Unit,
     private val onPerfUpdate: (fps: Int, avgMs: Float, worstMs: Float, javaMb: Int, nativeMb: Int, drawCalls: Int) -> Unit,
@@ -33,6 +36,12 @@ class DoomGameView(
     private var currentQuality = initialQuality.coerceIn(0, 2)
     @Volatile
     private var fpsCap30 = initialFpsCap30
+    @Volatile
+    private var camDist = initialCamDist
+    @Volatile
+    private var camHeight = initialCamHeight
+    @Volatile
+    private var camSens = initialCamSens
     private var renderThread: Thread? = null
     private var hudTick = 0
 
@@ -52,6 +61,12 @@ class DoomGameView(
 
     fun setFpsCap30(enabled: Boolean) {
         fpsCap30 = enabled
+    }
+
+    fun setCameraConfig(distance: Float, height: Float, sensitivity: Float) {
+        camDist = distance
+        camHeight = height
+        camSens = sensitivity
     }
 
     fun startLoop() {
@@ -180,6 +195,7 @@ class DoomGameView(
         surfaceReady = !status.startsWith("ERR:")
         if (surfaceReady) {
             NativeBridge.nativeSetQuality(currentQuality)
+            NativeBridge.nativeSetCameraConfig(camDist, camHeight, camSens)
             PbrTextureLoader.loadAll(context)
             CharacterLoader.load(context)
         }
@@ -198,6 +214,7 @@ class DoomGameView(
                 surfaceReady = !status.startsWith("ERR:")
                 if (surfaceReady) {
                     NativeBridge.nativeSetQuality(currentQuality)
+                    NativeBridge.nativeSetCameraConfig(camDist, camHeight, camSens)
                     PbrTextureLoader.loadAll(context)
                     CharacterLoader.load(context)
                 }

@@ -1199,21 +1199,12 @@ impl CharacterRenderer {
         ));
     }
 
-    /// Places the character 2.6 world units in front of the camera, feet strictly on ground `y = 0.0`,
-    /// facing directly back toward the camera (model local +Z points at the camera).
-    pub fn place_in_front(&mut self, cam_x: f32, cam_z: f32, cam_yaw: f32) {
-        let dist = 2.6f32;
-        let px = cam_x + cam_yaw.cos() * dist;
-        let pz = cam_z + cam_yaw.sin() * dist;
-        let py = -self.asset.min_y * self.asset.scale;
-        let to_cam_x = cam_x - px;
-        let to_cam_z = cam_z - pz;
-        self.placed_pos = Some([px, py, pz]);
-        self.placed_yaw = to_cam_x.atan2(to_cam_z);
-        log_char(&format!(
-            "Placed '{}' at ({px:.2}, {py:.2}, {pz:.2}) yaw={:.2} scale={:.3}",
-            self.asset.name, self.placed_yaw, self.asset.scale
-        ));
+    /// Updates the player character world transform to follow the player position and smooth yaw,
+    /// keeping feet grounded at `y = jump_y`.
+    pub fn set_pose(&mut self, world_x: f32, jump_y: f32, world_z: f32, model_yaw: f32) {
+        let py = -self.asset.min_y * self.asset.scale + jump_y;
+        self.placed_pos = Some([world_x, py, world_z]);
+        self.placed_yaw = model_yaw;
     }
 
     pub fn status_name(&self) -> &'static str {
@@ -1221,10 +1212,8 @@ impl CharacterRenderer {
             "PH"
         } else if self.asset.missing_textures > 0 {
             "CHK"
-        } else if self.placed_pos.is_some() {
-            "ON"
         } else {
-            "RDY"
+            "ON"
         }
     }
 

@@ -14,6 +14,7 @@ pub mod game;
 pub mod gpu;
 pub mod math;
 pub mod physics;
+pub mod roads;
 #[cfg(feature = "cpu-renderer")]
 pub mod renderer;
 pub mod textures;

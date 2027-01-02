@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::math::{fbm_2d, hash2d_f32, rgb, Rng};
+use crate::roads::RoadGraph;
 use crate::textures::{FloorTex, WallTex};
 
 pub const CHUNK_SIZE: i32 = 16;
@@ -147,6 +148,7 @@ impl Chunk {
 
 pub struct World {
     pub seed: u64,
+    pub roads: RoadGraph,
     pub chunks: HashMap<(i32, i32), Chunk>,
     pub discovered: HashSet<(i32, i32)>,
     pub pois: Vec<PoiMarker>,
@@ -157,6 +159,7 @@ impl World {
     pub fn new(seed: u64) -> Self {
         let mut w = Self {
             seed,
+            roads: RoadGraph::generate_test_district(seed),
             chunks: HashMap::new(),
             discovered: HashSet::new(),
             pois: Vec::new(),
@@ -287,11 +290,8 @@ impl World {
                     Biome::ObsidianCitadel => FloorTex::CrimsonFlagstone,
                 };
 
-                // Organic cross-world dirt roads near axes & repeating corridors
-                let road_wiggle_x = (wy as f32 * 0.08).sin() * 3.0;
-                let road_wiggle_y = (wx as f32 * 0.08).sin() * 3.0;
-                let on_road = ((wx as f32 - 8.0 + road_wiggle_x).abs() < 1.7)
-                    || ((wy as f32 - 8.0 + road_wiggle_y).abs() < 1.7);
+                // Connected deterministic road network graph (matches across chunk borders)
+                let on_road = self.roads.is_road_tile(wx, wy);
                 if on_road {
                     floor = FloorTex::DirtRoad;
                 }
@@ -319,17 +319,11 @@ impl World {
                 tiles[y * CHUNK_SIZE as usize + x].kind = kind;
                 tiles[y * CHUNK_SIZE as usize + x].floor = floor;
             };
-            // Road straight forward along y = 8 -> looking east (+x)
-            for x in 0..16 {
-                for y in 7..=9 {
-                    set(&mut tiles, x, y, TileKind::Empty, FloorTex::DirtRoad);
-                }
-            }
-            // Ruined stone archway ahead of player (player spawns at 3.5, 8.5 facing +x)
-            set(&mut tiles, 9, 5, TileKind::Wall { tex: WallTex::CrimsonBrick, height: 1.6 }, FloorTex::CrimsonFlagstone);
-            set(&mut tiles, 9, 6, TileKind::Wall { tex: WallTex::CrimsonBrick, height: 1.2 }, FloorTex::CrimsonFlagstone);
-            set(&mut tiles, 9, 10, TileKind::Wall { tex: WallTex::CrimsonBrick, height: 1.2 }, FloorTex::CrimsonFlagstone);
-            set(&mut tiles, 9, 11, TileKind::Wall { tex: WallTex::CrimsonBrick, height: 1.6 }, FloorTex::CrimsonFlagstone);
+            // Ruined stone archway ahead of player (outside main x=8.5 & y=8.5 road corridor)
+            set(&mut tiles, 12, 5, TileKind::Wall { tex: WallTex::CrimsonBrick, height: 1.6 }, FloorTex::CrimsonFlagstone);
+            set(&mut tiles, 12, 6, TileKind::Wall { tex: WallTex::CrimsonBrick, height: 1.2 }, FloorTex::CrimsonFlagstone);
+            set(&mut tiles, 12, 10, TileKind::Wall { tex: WallTex::CrimsonBrick, height: 1.2 }, FloorTex::CrimsonFlagstone);
+            set(&mut tiles, 12, 11, TileKind::Wall { tex: WallTex::CrimsonBrick, height: 1.6 }, FloorTex::CrimsonFlagstone);
 
             // Low flanking cover barricades
             set(&mut tiles, 13, 3, TileKind::Wall { tex: WallTex::ObsidianStone, height: 1.9 }, FloorTex::AshGround);
@@ -343,14 +337,14 @@ impl World {
             set(&mut tiles, 11, 14, TileKind::Lava, FloorTex::LavaPool);
             set(&mut tiles, 12, 14, TileKind::Lava, FloorTex::LavaPool);
 
-            // Torches flanking the gateway
-            spawns.push(ChunkSpawn { kind: SpawnKind::Torch, x: 8.6, y: 6.4 });
-            spawns.push(ChunkSpawn { kind: SpawnKind::Torch, x: 8.6, y: 10.6 });
-            // Explosive barrels & starter pickups right in view
-            spawns.push(ChunkSpawn { kind: SpawnKind::Barrel, x: 11.4, y: 7.2 });
-            spawns.push(ChunkSpawn { kind: SpawnKind::Barrel, x: 11.4, y: 9.8 });
-            spawns.push(ChunkSpawn { kind: SpawnKind::AmmoBox, x: 6.2, y: 7.4 });
-            spawns.push(ChunkSpawn { kind: SpawnKind::ArmorShard, x: 6.2, y: 9.6 });
+            // Torches flanking the gateway (outside roads)
+            spawns.push(ChunkSpawn { kind: SpawnKind::Torch, x: 11.4, y: 6.2 });
+            spawns.push(ChunkSpawn { kind: SpawnKind::Torch, x: 11.4, y: 10.8 });
+            // Explosive barrels & starter pickups right in view (off roads)
+            spawns.push(ChunkSpawn { kind: SpawnKind::Barrel, x: 11.4, y: 4.8 });
+            spawns.push(ChunkSpawn { kind: SpawnKind::Barrel, x: 11.4, y: 12.2 });
+            spawns.push(ChunkSpawn { kind: SpawnKind::AmmoBox, x: 5.5, y: 7.4 });
+            spawns.push(ChunkSpawn { kind: SpawnKind::ArmorShard, x: 5.5, y: 9.6 });
             // First Demon Portal visible further down the road in chunk (1,0) -> plus a guard here
             spawns.push(ChunkSpawn { kind: SpawnKind::Imp, x: 13.5, y: 8.5 });
             spawns.push(ChunkSpawn { kind: SpawnKind::PineTree, x: 4.5, y: 3.5 });
@@ -365,26 +359,26 @@ impl World {
             };
         }
 
-        // Guarantee first visible Demon Portal in chunk (1, 0) directly ahead along the road!
+        // Guarantee first visible Demon Portal in chunk (1, 0) just beside the main intersection!
         if cx == 1 && cy == 0 {
-            let px = cx * CHUNK_SIZE + 8;
-            let py = cy * CHUNK_SIZE + 8;
-            for lx in 4..12 {
-                for ly in 4..12 {
+            let px = cx * CHUNK_SIZE + 12;
+            let py = cy * CHUNK_SIZE + 12;
+            for lx in 10..15 {
+                for ly in 10..15 {
                     tiles[ly * CHUNK_SIZE as usize + lx].kind = TileKind::Empty;
                     tiles[ly * CHUNK_SIZE as usize + lx].floor = FloorTex::CrimsonFlagstone;
                 }
             }
-            // Flanking obsidian rune pillars
-            tiles[5 * CHUNK_SIZE as usize + 10].kind = TileKind::Wall { tex: WallTex::RunePillar, height: 1.8 };
+            // Flanking obsidian rune pillars (outside x=24.5 & y=8.5 road corridor)
             tiles[11 * CHUNK_SIZE as usize + 10].kind = TileKind::Wall { tex: WallTex::RunePillar, height: 1.8 };
+            tiles[14 * CHUNK_SIZE as usize + 10].kind = TileKind::Wall { tex: WallTex::RunePillar, height: 1.8 };
             spawns.push(ChunkSpawn { kind: SpawnKind::Portal, x: px as f32 + 0.5, y: py as f32 + 0.5 });
             spawns.push(ChunkSpawn { kind: SpawnKind::Imp, x: px as f32 - 2.0, y: py as f32 - 1.5 });
-            spawns.push(ChunkSpawn { kind: SpawnKind::Imp, x: px as f32 - 2.0, y: py as f32 + 2.5 });
-            spawns.push(ChunkSpawn { kind: SpawnKind::Barrel, x: px as f32 - 1.0, y: py as f32 + 0.5 });
-            spawns.push(ChunkSpawn { kind: SpawnKind::Medkit, x: px as f32 - 4.0, y: py as f32 + 3.0 });
-            spawns.push(ChunkSpawn { kind: SpawnKind::Torch, x: px as f32 + 2.0, y: py as f32 - 2.5 });
-            spawns.push(ChunkSpawn { kind: SpawnKind::Torch, x: px as f32 + 2.0, y: py as f32 + 3.5 });
+            spawns.push(ChunkSpawn { kind: SpawnKind::Imp, x: px as f32 - 1.0, y: py as f32 + 1.5 });
+            spawns.push(ChunkSpawn { kind: SpawnKind::Barrel, x: px as f32 - 1.2, y: py as f32 - 0.5 });
+            spawns.push(ChunkSpawn { kind: SpawnKind::Medkit, x: px as f32 - 2.5, y: py as f32 + 1.5 });
+            spawns.push(ChunkSpawn { kind: SpawnKind::Torch, x: px as f32 + 1.8, y: py as f32 - 1.2 });
+            spawns.push(ChunkSpawn { kind: SpawnKind::Torch, x: px as f32 + 1.8, y: py as f32 + 1.8 });
             poi = Some(PoiMarker {
                 x: px as f32 + 0.5,
                 y: py as f32 + 0.5,
@@ -646,6 +640,30 @@ impl World {
                 });
             }
         }
+
+        // Guarantee zero buildings, doors, lava, or blocking props overlap any road.
+        for ly in 0..CHUNK_SIZE {
+            for lx in 0..CHUNK_SIZE {
+                let wx = cx * CHUNK_SIZE + lx;
+                let wy = cy * CHUNK_SIZE + ly;
+                if self.roads.is_road_tile(wx, wy) {
+                    let t = &mut tiles[(ly * CHUNK_SIZE + lx) as usize];
+                    t.kind = TileKind::Empty;
+                    t.floor = FloorTex::DirtRoad;
+                }
+            }
+        }
+        spawns.retain(|s| {
+            let blocking = matches!(
+                s.kind,
+                SpawnKind::Barrel
+                    | SpawnKind::PineTree
+                    | SpawnKind::Torch
+                    | SpawnKind::Shrine
+                    | SpawnKind::Portal
+            );
+            !blocking || !self.roads.contains_point(s.x, s.y, 0.35)
+        });
 
         Chunk {
             cx,

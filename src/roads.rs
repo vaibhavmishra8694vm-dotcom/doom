@@ -282,6 +282,20 @@ impl RoadGraph {
         self.contains_point(tx as f32 + 0.5, ty as f32 + 0.5, 0.0)
     }
 
+    /// Returns `true` if any part of tile `[tx..tx+1, ty..ty+1]` overlaps a road or its raised footpath.
+    #[inline]
+    pub fn tile_overlaps_road_or_footpath(&self, tx: i32, ty: i32) -> bool {
+        let x0 = tx as f32;
+        let y0 = ty as f32;
+        let x1 = x0 + 1.0;
+        let y1 = y0 + 1.0;
+        self.contains_point(x0 + 0.5, y0 + 0.5, FOOTPATH_WIDTH)
+            || self.contains_point(x0, y0, FOOTPATH_WIDTH)
+            || self.contains_point(x1, y0, FOOTPATH_WIDTH)
+            || self.contains_point(x0, y1, FOOTPATH_WIDTH)
+            || self.contains_point(x1, y1, FOOTPATH_WIDTH)
+    }
+
     /// Returns `true` if point is strictly inside an intersection box (no lane dashes drawn there).
     pub fn inside_intersection(&self, wx: f32, wy: f32, margin: f32) -> bool {
         for n in &self.nodes {

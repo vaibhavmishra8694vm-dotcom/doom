@@ -18,7 +18,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::entities::{EnemyKind, ProjKind, PropKind};
 use crate::game::Game;
 use crate::textures::{FloorTex, WallTex};
-use crate::world::{TileKind, World, CHUNK_SIZE};
+use crate::world::{district_style, TileKind, World, CHUNK_SIZE};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -26,7 +26,7 @@ pub struct Vertex {
     pub pos: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
-    /// Linear-ish RGB color tint + material flag in `.w` (1.0 = standard lit, 0.0 = emissive/unlit)
+    /// Linear-ish RGB color tint + material flag in `.w` (1.0 = standard lit, 0.25 = night-glow window, 0.0 = always emissive)
     pub color: [f32; 4],
     /// Unit tangent along +U in `.xyz`; handedness (+1/-1) for OpenGL `nor_gl` bitangent in `.w`
     pub tangent: [f32; 4],
@@ -55,7 +55,10 @@ impl Vertex {
 pub const LAVA_DEPTH: f32 = -0.14;
 /// World-space UV density: 1 full 512x512 texture tile per 2 world units.
 pub const UV_WORLD_SCALE: f32 = 0.5;
+/// Distance threshold switching buildings from full modular detail (`lod=0`) to low-poly (`lod=1`).
+pub const BUILDING_LOD_DIST: f32 = 24.0;
 
+pub use super::buildings::{build_instanced_rooftop_unit_mesh, BuildingInstance};
 use super::buildings::{
     emit_barrel, emit_building_face, emit_door_frame, emit_pine_tree, emit_roof_details,
     emit_street_lamp, push_box_closed, push_octahedron, push_prism, Face,
@@ -287,10 +290,23 @@ fn tile_surface_height(kind: TileKind) -> f32 {
 }
 
 /// Build static 3D world geometry for one `16x16` chunk using modular 3D buildings,
-/// recessed windows, doors, roof edges/parapets, sidewalk curbs, and street props.
+/// recessed windows, doors, balconies, roof edges/parapets, sidewalk curbs, and street props.
 pub fn build_chunk_mesh(world: &World, cx: i32, cy: i32) -> (Vec<Vertex>, Vec<u32>) {
-    let mut verts = Vec::with_capacity(2048);
-    let mut indices = Vec::with_capacity(3072);
+    let (verts, indices, _) = build_chunk_mesh_lod(world, cx, cy, 0);
+    (verts, indices)
+}
+
+/// Build static 3D world geometry at the requested LOD (`0` = near modular detail, `1` = far low-poly).
+/// Returns `(vertices, indices, rooftop_instances)` where `rooftop_instances` reuse a single shared mesh.
+pub fn build_chunk_mesh_lod(
+    world: &World,
+    cx: i32,
+    cy: i32,
+    lod: u8,
+) -> (Vec<Vertex>, Vec<u32>, Vec<BuildingInstance>) {
+    let mut verts = Vec::with_capacity(if lod == 0 { 2048 } else { 768 });
+    let mut indices = Vec::with_capacity(if lod == 0 { 3072 } else { 1024 });
+    let mut instances = Vec::new();
 
     for ly in 0..CHUNK_SIZE {
         for lx in 0..CHUNK_SIZE {
@@ -307,9 +323,14 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cy: i32) -> (Vec<Vertex>, Vec<u3
                 TileKind::Wall { tex, height } => {
                     let col = wall_color(tex);
                     let mat = wall_mat_id(tex);
+                    let style = district_style(world.seed, wx, wy);
                     let s = UV_WORLD_SCALE;
                     let start = verts.len();
-                    emit_roof_details(&mut verts, &mut indices, world.seed, wx, wy, tex, height, col);
+                    if let Some(inst) = emit_roof_details(
+                        &mut verts, &mut indices, world.seed, wx, wy, tex, height, col, style, lod,
+                    ) {
+                        instances.push(inst);
+                    }
                     tag_mat_range(&mut verts, start, mat);
 
                     // Emit side faces with continuous world-space UVs (no stretching on large/tall walls)
@@ -323,7 +344,7 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cy: i32) -> (Vec<Vertex>, Vec<u3
                             col, mat,
                         );
                         let fs = verts.len();
-                        emit_building_face(&mut verts, &mut indices, world, wx, wy, tex, height, h_n, Face::North);
+                        emit_building_face(&mut verts, &mut indices, world, wx, wy, tex, height, h_n, Face::North, style, lod);
                         tag_mat_range(&mut verts, fs, mat);
                     }
                     let h_s = tile_surface_height(world.tile_at(wx, wy + 1).kind);
@@ -336,7 +357,7 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cy: i32) -> (Vec<Vertex>, Vec<u3
                             col, mat,
                         );
                         let fs = verts.len();
-                        emit_building_face(&mut verts, &mut indices, world, wx, wy, tex, height, h_s, Face::South);
+                        emit_building_face(&mut verts, &mut indices, world, wx, wy, tex, height, h_s, Face::South, style, lod);
                         tag_mat_range(&mut verts, fs, mat);
                     }
                     let h_w = tile_surface_height(world.tile_at(wx - 1, wy).kind);
@@ -349,7 +370,7 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cy: i32) -> (Vec<Vertex>, Vec<u3
                             col, mat,
                         );
                         let fs = verts.len();
-                        emit_building_face(&mut verts, &mut indices, world, wx, wy, tex, height, h_w, Face::West);
+                        emit_building_face(&mut verts, &mut indices, world, wx, wy, tex, height, h_w, Face::West, style, lod);
                         tag_mat_range(&mut verts, fs, mat);
                     }
                     let h_e = tile_surface_height(world.tile_at(wx + 1, wy).kind);
@@ -362,7 +383,7 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cy: i32) -> (Vec<Vertex>, Vec<u3
                             col, mat,
                         );
                         let fs = verts.len();
-                        emit_building_face(&mut verts, &mut indices, world, wx, wy, tex, height, h_e, Face::East);
+                        emit_building_face(&mut verts, &mut indices, world, wx, wy, tex, height, h_e, Face::East, style, lod);
                         tag_mat_range(&mut verts, fs, mat);
                     }
                 }
@@ -440,7 +461,7 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cy: i32) -> (Vec<Vertex>, Vec<u3
     // Emit flat painted lane markings, zebra crossings, raised footpaths & curbs from RoadGraph.
     emit_road_surfaces(&mut verts, &mut indices, world, cx, cy);
 
-    (verts, indices)
+    (verts, indices, instances)
 }
 
 fn emit_road_surfaces(
@@ -900,5 +921,33 @@ mod tests {
         i.clear();
         push_octahedron(&mut v, &mut i, 0.0, 0.5, 0.0, 0.2, 0.3, [1.0, 0.5, 0.2, 0.0]);
         assert_valid_outward_mesh(&v, &i, "push_octahedron");
+
+        let (rv, ri) = build_instanced_rooftop_unit_mesh();
+        assert_valid_outward_mesh(&rv, &ri, "instanced_rooftop_unit");
+    }
+
+    #[test]
+    fn varied_buildings_lod_and_instancing_work() {
+        let mut world = World::new(0xD00D_2026);
+        world.ensure_chunks_around(24.5, 8.5, 2);
+        let mut found_building_chunk = false;
+        let mut total_instances = 0usize;
+        for &(cx, cy) in world.chunks.keys() {
+            let (v0a, i0a, inst_a) = build_chunk_mesh_lod(&world, cx, cy, 0);
+            let (v0b, i0b, inst_b) = build_chunk_mesh_lod(&world, cx, cy, 0);
+            let (v1, i1, inst_far) = build_chunk_mesh_lod(&world, cx, cy, 1);
+            assert_eq!(v0a.len(), v0b.len(), "near chunk verts must be deterministic");
+            assert_eq!(i0a, i0b, "near chunk mesh must be deterministic");
+            assert_eq!(inst_a, inst_b, "rooftop instances must be deterministic");
+            assert!(inst_far.is_empty(), "far LOD should omit instanced rooftop units");
+            total_instances += inst_a.len();
+            if v0a.len() > v1.len() && i0a.len() > i1.len() {
+                assert_valid_outward_mesh(&v0a, &i0a, "chunk lod0");
+                assert_valid_outward_mesh(&v1, &i1, "chunk lod1");
+                found_building_chunk = true;
+            }
+        }
+        assert!(found_building_chunk, "expected at least one building chunk where lod0 > lod1");
+        assert!(total_instances > 0, "expected shared instanced rooftop HVAC units on tall buildings");
     }
 }

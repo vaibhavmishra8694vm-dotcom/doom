@@ -29,7 +29,10 @@ use crate::types::ScreenMode;
 use character::CharacterRenderer;
 use ibl::{biome_exposure, biome_index, biome_sun_color, biome_sun_dir, srgb_u32_to_linear, IblSet};
 use mat4::{Mat4, Vec3};
-use mesh::{build_chunk_mesh, build_dynamic_mesh, Vertex};
+use mesh::{
+    build_chunk_mesh_lod, build_dynamic_mesh, build_instanced_rooftop_unit_mesh, BuildingInstance,
+    Vertex, BUILDING_LOD_DIST,
+};
 use pbr::{MaterialTextureSet, MaterialView, RawTextureSource};
 use shadows::{ShadowMode, ShadowSystem};
 
@@ -248,6 +251,10 @@ struct GpuChunk {
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     index_count: u32,
+    lod1_vertex_buf: wgpu::Buffer,
+    lod1_index_buf: wgpu::Buffer,
+    lod1_index_count: u32,
+    instances: Vec<BuildingInstance>,
 }
 
 struct DepthTarget {
@@ -432,6 +439,13 @@ pub struct GpuRenderer {
     black_tex: wgpu::Texture,
     black_view: wgpu::TextureView,
     scene_pipeline: wgpu::RenderPipeline,
+    instanced_pipeline: wgpu::RenderPipeline,
+    rooftop_vb: wgpu::Buffer,
+    rooftop_ib: wgpu::Buffer,
+    rooftop_index_count: u32,
+    rooftop_inst_buf: Option<wgpu::Buffer>,
+    rooftop_inst_cap: usize,
+    visible_rooftop_instances: Vec<BuildingInstance>,
     sky_pipeline: wgpu::RenderPipeline,
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
@@ -823,6 +837,56 @@ impl GpuRenderer {
             cache: None,
         });
 
+        let instanced_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("doom-instanced-building-pipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &scene_shader,
+                entry_point: Some("vs_instanced"),
+                buffers: &[Vertex::layout(), BuildingInstance::layout()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &scene_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: hdr_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let (rv, ri) = build_instanced_rooftop_unit_mesh();
+        let rooftop_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("doom-rooftop-unit-vb"),
+            contents: bytemuck::cast_slice(&rv),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let rooftop_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("doom-rooftop-unit-ib"),
+            contents: bytemuck::cast_slice(&ri),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let rooftop_index_count = ri.len() as u32;
+
         // Post-processing pipelines (bright extract, blur H, blur V, ACES tonemap)
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("doom-post-shader"),
@@ -1036,6 +1100,13 @@ impl GpuRenderer {
             black_tex,
             black_view,
             scene_pipeline,
+            instanced_pipeline,
+            rooftop_vb,
+            rooftop_ib,
+            rooftop_index_count,
+            rooftop_inst_buf: None,
+            rooftop_inst_cap: 0,
+            visible_rooftop_instances: Vec::with_capacity(256),
             sky_pipeline,
             globals_buf,
             globals_bg,
@@ -1507,10 +1578,11 @@ impl GpuRenderer {
     fn sync_chunks(&mut self, game: &Game) {
         for &(cx, cy) in game.world.chunks.keys() {
             if !self.chunks.contains_key(&(cx, cy)) {
-                let (verts, indices) = build_chunk_mesh(&game.world, cx, cy);
+                let (verts, indices, instances) = build_chunk_mesh_lod(&game.world, cx, cy, 0);
                 if indices.is_empty() {
                     continue;
                 }
+                let (v1, i1, _) = build_chunk_mesh_lod(&game.world, cx, cy, 1);
                 let vertex_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("doom-chunk-vb"),
                     contents: bytemuck::cast_slice(&verts),
@@ -1521,12 +1593,26 @@ impl GpuRenderer {
                     contents: bytemuck::cast_slice(&indices),
                     usage: wgpu::BufferUsages::INDEX,
                 });
+                let lod1_vertex_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("doom-chunk-lod1-vb"),
+                    contents: bytemuck::cast_slice(&v1),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let lod1_index_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("doom-chunk-lod1-ib"),
+                    contents: bytemuck::cast_slice(&i1),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
                 self.chunks.insert(
                     (cx, cy),
                     GpuChunk {
                         vertex_buf,
                         index_buf,
                         index_count: indices.len() as u32,
+                        lod1_vertex_buf,
+                        lod1_index_buf,
+                        lod1_index_count: i1.len() as u32,
+                        instances,
                     },
                 );
             }
@@ -1640,6 +1726,10 @@ impl GpuRenderer {
         let muzzle_y = 0.62 + game.player.jump_z * 0.42;
         let muzzle_z = game.player.y + p_yaw.sin() * 0.62;
 
+        // Night factor matches src/renderer.rs time-of-day cycle (0 = day, 1 = night).
+        let tod = (game.time * 0.025).sin() * 0.5 + 0.5;
+        let night_factor = 1.0 - tod;
+
         let globals = GlobalsUniform {
             view_proj: vp.0,
             inv_view_proj: inv_vp.0,
@@ -1647,13 +1737,41 @@ impl GpuRenderer {
             sun_dir: [sun_dir[0], sun_dir[1], sun_dir[2], 0.0],
             sun_color: [sun_col[0], sun_col[1], sun_col[2], 1.0],
             fog_color: [fog_lin[0], fog_lin[1], fog_lin[2], 1.0],
-            fog_params: [spec.fog_start, spec.fog_end, self.material_view as u8 as f32, 0.0],
+            fog_params: [spec.fog_start, spec.fog_end, self.material_view as u8 as f32, night_factor],
             muzzle_light: [muzzle_x, muzzle_y, muzzle_z, muzzle_intensity],
             muzzle_color: muzzle_col,
         };
         set_diag_ctx(&self.diag, "render:write_globals");
         self.queue
             .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+
+        // Gather visible near-LOD rooftop unit instances into a single GPU buffer.
+        let cull_dist_pre = spec.draw_distance + 8.0;
+        self.visible_rooftop_instances.clear();
+        for (&(cx, cy), chunk) in &self.chunks {
+            if !chunk.instances.is_empty()
+                && chunk_within_draw_distance(cx, cy, cam_x, cam_z, cull_dist_pre.min(BUILDING_LOD_DIST))
+            {
+                self.visible_rooftop_instances.extend_from_slice(&chunk.instances);
+            }
+        }
+        let rooftop_inst_count = self.visible_rooftop_instances.len() as u32;
+        if rooftop_inst_count > 0 {
+            let need = self.visible_rooftop_instances.len();
+            if need > self.rooftop_inst_cap || self.rooftop_inst_buf.is_none() {
+                let cap = need.next_power_of_two().max(64);
+                self.rooftop_inst_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("doom-rooftop-inst-buf"),
+                    size: (cap * std::mem::size_of::<BuildingInstance>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.rooftop_inst_cap = cap;
+            }
+            if let Some(ibuf) = &self.rooftop_inst_buf {
+                self.queue.write_buffer(ibuf, 0, bytemuck::cast_slice(&self.visible_rooftop_instances));
+            }
+        }
 
         set_diag_ctx(&self.diag, "render:acquire_surface_texture");
         let surface = match self.surface.as_ref() {
@@ -1764,9 +1882,15 @@ impl GpuRenderer {
                             if !chunk_within_draw_distance(cx, cy, cam_x, cam_z, cull_dist) {
                                 continue;
                             }
-                            spass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
-                            spass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                            spass.draw_indexed(0..chunk.index_count, 0, 0..1);
+                            if chunk_within_draw_distance(cx, cy, cam_x, cam_z, BUILDING_LOD_DIST) {
+                                spass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
+                                spass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                                spass.draw_indexed(0..chunk.index_count, 0, 0..1);
+                            } else {
+                                spass.set_vertex_buffer(0, chunk.lod1_vertex_buf.slice(..));
+                                spass.set_index_buffer(chunk.lod1_index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                                spass.draw_indexed(0..chunk.lod1_index_count, 0, 0..1);
+                            }
                             draw_calls += 1;
                         }
                         if !self.dyn_indices.is_empty() {
@@ -1847,10 +1971,34 @@ impl GpuRenderer {
                     if !chunk_within_draw_distance(cx, cy, cam_x, cam_z, cull_dist) {
                         continue;
                     }
-                    rpass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
-                    rpass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed(0..chunk.index_count, 0, 0..1);
+                    if chunk_within_draw_distance(cx, cy, cam_x, cam_z, BUILDING_LOD_DIST) {
+                        rpass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
+                        rpass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.draw_indexed(0..chunk.index_count, 0, 0..1);
+                    } else {
+                        rpass.set_vertex_buffer(0, chunk.lod1_vertex_buf.slice(..));
+                        rpass.set_index_buffer(chunk.lod1_index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.draw_indexed(0..chunk.lod1_index_count, 0, 0..1);
+                    }
                     draw_calls += 1;
+                }
+
+                // Single hardware-instanced draw call reusing one rooftop HVAC mesh across all near buildings.
+                if rooftop_inst_count > 0 {
+                    if let Some(ibuf) = &self.rooftop_inst_buf {
+                        set_diag_ctx(&diag, format!("render:hdr-scene({scene_w}x{scene_h}):rooftop-inst"));
+                        rpass.set_pipeline(&self.instanced_pipeline);
+                        rpass.set_bind_group(0, &self.globals_bg, &[]);
+                        rpass.set_bind_group(1, ibl_bg, &[]);
+                        rpass.set_bind_group(2, &self.pbr.bind_group, &[]);
+                        rpass.set_bind_group(3, &self.shadows.scene_bg, &[]);
+                        rpass.set_vertex_buffer(0, self.rooftop_vb.slice(..));
+                        rpass.set_vertex_buffer(1, ibuf.slice(..));
+                        rpass.set_index_buffer(self.rooftop_ib.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.draw_indexed(0..self.rooftop_index_count, 0, 0..rooftop_inst_count);
+                        draw_calls += 1;
+                        rpass.set_pipeline(&self.scene_pipeline);
+                    }
                 }
 
                 if !self.dyn_indices.is_empty() {

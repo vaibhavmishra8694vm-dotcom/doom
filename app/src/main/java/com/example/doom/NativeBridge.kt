@@ -66,6 +66,7 @@ object NativeBridge {
     external fun nativeGetQuality(): Int
     external fun nativeParseQuality(raw: String): Int
     external fun nativeGetDrawCalls(): Int
+    external fun nativeGetTriangles(): Int
     external fun nativeUsesAstc(): Boolean
     external fun nativeUploadPbrAstc(mat: Int, slot: Int, data: ByteArray)
     external fun nativeUploadPbrRgba(mat: Int, slot: Int, width: Int, height: Int, data: ByteArray)

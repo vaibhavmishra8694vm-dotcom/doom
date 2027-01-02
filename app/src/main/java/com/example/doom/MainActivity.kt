@@ -54,8 +54,8 @@ class MainActivity : AppCompatActivity() {
             initialCamMode = savedCamMode,
             onModeChanged = { mode -> controlsView.setGameMode(mode) },
             onHudUpdate = { stats -> controlsView.setHudText(stats) },
-            onPerfUpdate = { fps, avgMs, worstMs, javaMb, nativeMb, drawCalls ->
-                controlsView.setPerfStats(fps, avgMs, worstMs, javaMb, nativeMb, drawCalls)
+            onPerfUpdate = { fps, avgMs, worstMs, javaMb, nativeMb, drawCalls, triangles ->
+                controlsView.setPerfStats(fps, avgMs, worstMs, javaMb, nativeMb, drawCalls, triangles)
             },
             onRustPanic = { detail ->
                 if (!showingRustPanicDialog) {

@@ -57,6 +57,36 @@ pub const LAVA_DEPTH: f32 = -0.14;
 pub const UV_WORLD_SCALE: f32 = 0.5;
 /// Distance threshold switching buildings from full modular detail (`lod=0`) to low-poly (`lod=1`).
 pub const BUILDING_LOD_DIST: f32 = 24.0;
+/// Hysteresis band preventing LOD popping at `BUILDING_LOD_DIST`.
+pub const BUILDING_LOD_HYSTERESIS: f32 = 3.0;
+/// Distance threshold switching props, trees, and distant enemies to low-poly silhouettes.
+pub const PROP_LOD_DIST: f32 = 16.0;
+/// Hysteresis band for prop/tree/character LOD switches.
+pub const PROP_LOD_HYSTERESIS: f32 = 2.5;
+
+/// Frustum + shadow-aware culling parameters shared between dynamic mesh builder and renderer.
+#[derive(Clone, Copy, Debug)]
+pub struct CullContext {
+    pub cam_frustum: super::mat4::Frustum,
+    pub shadow_frustum: Option<super::mat4::Frustum>,
+    pub max_dist: f32,
+}
+
+impl CullContext {
+    /// Returns `true` if the sphere is visible directly OR still inside the shadow frustum.
+    #[inline]
+    pub fn is_visible_or_casts_shadow(&self, center: [f32; 3], radius: f32) -> bool {
+        if self.cam_frustum.intersects_sphere(center, radius) {
+            return true;
+        }
+        if let Some(sf) = &self.shadow_frustum {
+            if sf.intersects_sphere(center, radius) {
+                return true;
+            }
+        }
+        false
+    }
+}
 
 pub use super::buildings::{build_instanced_rooftop_unit_mesh, BuildingInstance};
 use super::buildings::{
@@ -648,21 +678,46 @@ fn emit_road_surfaces(
 /// pickups, and clearly marked placeholder silhouettes for enemies/corpses/projectiles
 /// (to be replaced with rigged glTF models in a later phase).
 pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Vec<u32>) {
+    build_dynamic_mesh_culled(game, None, verts, indices);
+}
+
+/// Builds dynamic 3D geometry with optional camera+shadow frustum culling, quality-preset
+/// distance culling, and low-poly distant LODs for trees, props, traffic signals, and characters.
+pub fn build_dynamic_mesh_culled(
+    game: &Game,
+    cull: Option<&CullContext>,
+    verts: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+) {
     verts.clear();
     indices.clear();
 
     let px = game.player.x;
     let py = game.player.y;
-    let cull_d2 = 42.0 * 42.0;
+    let max_d = cull.map_or(42.0, |c| c.max_dist);
+    let cull_d2 = max_d * max_d;
+    let lod_d2 = (PROP_LOD_DIST + PROP_LOD_HYSTERESIS).powi(2);
+
+    let keep = |x: f32, y_h: f32, z: f32, r: f32| -> bool {
+        if let Some(c) = cull {
+            c.is_visible_or_casts_shadow([x, y_h, z], r)
+        } else {
+            true
+        }
+    };
 
     // 1. Real 3D sliding doors near player with stepped steel frames & beacons
     let ptx = px.floor() as i32;
     let pty = py.floor() as i32;
-    for dy in -28..=28 {
-        for dx in -28..=28 {
+    let door_r = (max_d.ceil() as i32).clamp(8, 36);
+    for dy in -door_r..=door_r {
+        for dx in -door_r..=door_r {
             let wx = ptx + dx;
             let wy = pty + dy;
             if let TileKind::Door { open } = game.world.tile_at(wx, wy).kind {
+                if !keep(wx as f32 + 0.5, 0.7, wy as f32 + 0.5, 1.3) {
+                    continue;
+                }
                 let slide = open.clamp(0.0, 1.0) * 0.92;
                 let ns_walls = matches!(game.world.tile_at(wx, wy - 1).kind, TileKind::Wall { .. })
                     || matches!(game.world.tile_at(wx, wy + 1).kind, TileKind::Wall { .. });
@@ -687,26 +742,44 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
         }
     }
 
-    // 2. Modular procedural 3D street props & pickups (listed in ASSETS.md)
+    // 2. Modular procedural 3D street props & pickups (frustum+shadow culled, LOD near/far)
     for prop in &game.props {
         if !prop.active {
             continue;
         }
-        if (prop.x - px).powi(2) + (prop.y - py).powi(2) > cull_d2 {
+        let d2 = (prop.x - px).powi(2) + (prop.y - py).powi(2);
+        if d2 > cull_d2 {
             continue;
         }
+        let bound_r = match prop.kind {
+            PropKind::PineTree | PropKind::Portal => 1.8,
+            _ => 0.9,
+        };
+        if !keep(prop.x, 0.7, prop.y, bound_r) {
+            continue;
+        }
+        let far_lod = d2 > lod_d2;
         let x = prop.x;
         let z = prop.y;
         let bob = (game.time * 3.2 + prop.bob_seed).sin() * 0.06;
         let ps = verts.len();
         match prop.kind {
             PropKind::Barrel => {
-                emit_barrel(verts, indices, x, z);
+                if far_lod {
+                    push_prism(verts, indices, x, z, 0.0, 0.68, 0.23, 0.23, 5, [0.76, 0.14, 0.12, 1.0], true);
+                } else {
+                    emit_barrel(verts, indices, x, z);
+                }
                 tag_mat_range(verts, ps, MAT_METAL);
             }
             PropKind::Torch => {
                 let pulse = 0.90 + (game.time * 6.0 + prop.bob_seed).sin() * 0.12;
-                emit_street_lamp(verts, indices, x, z, pulse);
+                if far_lod {
+                    push_box_closed(verts, indices, x - 0.04, x + 0.04, 0.0, 1.22, z - 0.04, z + 0.04, [0.12, 0.13, 0.16, 1.0]);
+                    push_box_closed(verts, indices, x - 0.09, x + 0.09, 1.22, 1.40, z - 0.09, z + 0.09, [1.0 * pulse, 0.62 * pulse, 0.22 * pulse, 0.0]);
+                } else {
+                    emit_street_lamp(verts, indices, x, z, pulse);
+                }
                 tag_mat_range(verts, ps, MAT_METAL);
             }
             PropKind::Portal => {
@@ -729,13 +802,19 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
                 tag_mat_range(verts, ps, MAT_CONCRETE);
             }
             PropKind::Shrine => {
-                push_prism(verts, indices, x, z, 0.0, 0.18, 0.36, 0.32, 8, [0.76, 0.78, 0.82, 1.0], true);
-                push_prism(verts, indices, x, z, 0.18, 0.44, 0.26, 0.22, 8, [0.88, 0.90, 0.94, 1.0], true);
+                push_prism(verts, indices, x, z, 0.0, 0.18, 0.36, 0.32, if far_lod { 5 } else { 8 }, [0.76, 0.78, 0.82, 1.0], true);
+                push_prism(verts, indices, x, z, 0.18, 0.44, 0.26, 0.22, if far_lod { 5 } else { 8 }, [0.88, 0.90, 0.94, 1.0], true);
                 push_octahedron(verts, indices, x, 0.82 + bob, z, 0.18, 0.30, [0.18, 0.95, 0.54, 0.0]);
                 tag_mat_range(verts, ps, MAT_CONCRETE);
             }
             PropKind::PineTree => {
-                emit_pine_tree(verts, indices, x, z);
+                if far_lod {
+                    // Low-poly distant tree: trunk box + 4-sided pyramid canopy
+                    push_box_closed(verts, indices, x - 0.10, x + 0.10, 0.0, 0.82, z - 0.10, z + 0.10, [0.24, 0.15, 0.10, 1.0]);
+                    push_prism(verts, indices, x, z, 0.70, 2.28, 0.66, 0.04, 4, [0.13, 0.28, 0.16, 1.0], true);
+                } else {
+                    emit_pine_tree(verts, indices, x, z);
+                }
                 tag_mat_range(verts, ps, MAT_GROUND);
             }
             PropKind::Medkit => {
@@ -755,9 +834,10 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
                 tag_mat_range(verts, ps, MAT_METAL);
             }
             PropKind::PlasmaCell => {
-                push_prism(verts, indices, x, z, 0.18 + bob, 0.24 + bob, 0.15, 0.15, 8, [0.76, 0.80, 0.88, 1.0], true);
-                push_prism(verts, indices, x, z, 0.24 + bob, 0.48 + bob, 0.12, 0.12, 8, [0.16, 0.92, 1.0, 0.0], false);
-                push_prism(verts, indices, x, z, 0.48 + bob, 0.54 + bob, 0.15, 0.15, 8, [0.76, 0.80, 0.88, 1.0], true);
+                let segs = if far_lod { 5 } else { 8 };
+                push_prism(verts, indices, x, z, 0.18 + bob, 0.24 + bob, 0.15, 0.15, segs, [0.76, 0.80, 0.88, 1.0], true);
+                push_prism(verts, indices, x, z, 0.24 + bob, 0.48 + bob, 0.12, 0.12, segs, [0.16, 0.92, 1.0, 0.0], false);
+                push_prism(verts, indices, x, z, 0.48 + bob, 0.54 + bob, 0.15, 0.15, segs, [0.76, 0.80, 0.88, 1.0], true);
                 tag_mat_range(verts, ps, MAT_METAL);
             }
             PropKind::HellCore => {
@@ -774,7 +854,7 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
     // 2b. Traffic signals at 3-way/4-way junctions (high-detail near, low-poly LOD far)
     for pole in game.world.roads.signal_poles() {
         let d2 = (pole.x - px).powi(2) + (pole.y - py).powi(2);
-        if d2 > cull_d2 {
+        if d2 > cull_d2 || !keep(pole.x, 1.1, pole.y, 1.5) {
             continue;
         }
         let color = game.world.roads.pole_color_at(pole, game.time);
@@ -789,7 +869,6 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
 
         let ss = verts.len();
         if d2 <= crate::roads::SIGNAL_LOD_DIST * crate::roads::SIGNAL_LOD_DIST {
-            // Near: round pole + arm + housing + 3 emissive lamps
             push_prism(verts, indices, pole.x, pole.y, base_y, top_y, 0.065, 0.055, 6, pole_col, true);
             let hx = pole.x + pole.dir_x * 0.26;
             let hz = pole.y + pole.dir_y * 0.26;
@@ -807,7 +886,6 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
             push_box_closed(verts, indices, hx - 0.06, hx + 0.06, top_y - 0.50, top_y - 0.40, hz - 0.105, hz + 0.105, grn_c);
             tag_mat_range(verts, ls, MAT_METAL);
         } else {
-            // Far LOD: slim box pole + single active emissive beacon cube
             push_box_closed(verts, indices, pole.x - 0.055, pole.x + 0.055, base_y, top_y - 0.22, pole.y - 0.055, pole.y + 0.055, pole_col);
             let active_c = match color {
                 crate::roads::SignalColor::Red => red_c,
@@ -819,9 +897,10 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
         }
     }
 
-    // 3. Temporary geometric placeholder enemies (distinct silhouette/color per type; glTF planned later)
+    // 3. Enemies (frustum+shadow culled; multi-part near, single low-poly silhouette far)
     for e in &game.enemies {
-        if (e.x - px).powi(2) + (e.y - py).powi(2) > cull_d2 {
+        let d2 = (e.x - px).powi(2) + (e.y - py).powi(2);
+        if d2 > cull_d2 || !keep(e.x, 0.7, e.y, 1.3) {
             continue;
         }
         let r = e.kind.radius();
@@ -848,10 +927,15 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
             eye_col = [1.0, 1.0, 0.92, 0.0];
         }
         let es = verts.len();
-        push_prism(verts, indices, e.x, e.y, 0.0, h * 0.46, r * 0.72, r * 0.92, 6, col, true);
-        push_prism(verts, indices, e.x, e.y, h * 0.46, h * 0.78, r * 0.98, r * 0.76, 6, col, true);
-        push_prism(verts, indices, e.x, e.y, h * 0.78, h, r * 0.56, r * 0.42, 6, col, true);
-        push_prism(verts, indices, e.x, e.y, h * 0.84, h * 0.91, r * 0.58, r * 0.56, 6, eye_col, false);
+        if d2 > lod_d2 {
+            push_prism(verts, indices, e.x, e.y, 0.0, h, r * 0.85, r * 0.55, 5, col, true);
+            push_prism(verts, indices, e.x, e.y, h * 0.80, h * 0.90, r * 0.62, r * 0.58, 5, eye_col, false);
+        } else {
+            push_prism(verts, indices, e.x, e.y, 0.0, h * 0.46, r * 0.72, r * 0.92, 6, col, true);
+            push_prism(verts, indices, e.x, e.y, h * 0.46, h * 0.78, r * 0.98, r * 0.76, 6, col, true);
+            push_prism(verts, indices, e.x, e.y, h * 0.78, h, r * 0.56, r * 0.42, 6, col, true);
+            push_prism(verts, indices, e.x, e.y, h * 0.84, h * 0.91, r * 0.58, r * 0.56, 6, eye_col, false);
+        }
         tag_mat_range(verts, es, MAT_METAL);
     }
 

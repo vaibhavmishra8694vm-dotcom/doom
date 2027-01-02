@@ -197,6 +197,86 @@ impl Mat4 {
     }
 }
 
+/// Six normalized clip-space frustum planes extracted from a column-major `[0, 1]`-depth VP matrix.
+/// Each plane stores `[nx, ny, nz, d]` with positive side pointing inside the frustum.
+#[derive(Clone, Copy, Debug)]
+pub struct Frustum {
+    pub planes: [[f32; 4]; 6],
+}
+
+impl Frustum {
+    #[inline]
+    fn normalize_plane(p: [f32; 4]) -> [f32; 4] {
+        let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        if len > 1e-6 {
+            [p[0] / len, p[1] / len, p[2] / len, p[3] / len]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        }
+    }
+
+    /// Gribb-Hartmann frustum extraction for right-handed `[0, 1]` clip depth (wgpu).
+    pub fn from_vp(vp: Mat4) -> Self {
+        let m = vp.0;
+        let row = |r: usize| [m[0][r], m[1][r], m[2][r], m[3][r]];
+        let r0 = row(0);
+        let r1 = row(1);
+        let r2 = row(2);
+        let r3 = row(3);
+        let add = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+        let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+        Self {
+            planes: [
+                Self::normalize_plane(add(r3, r0)), // Left
+                Self::normalize_plane(sub(r3, r0)), // Right
+                Self::normalize_plane(add(r3, r1)), // Bottom
+                Self::normalize_plane(sub(r3, r1)), // Top
+                Self::normalize_plane(r2),          // Near (z >= 0)
+                Self::normalize_plane(sub(r3, r2)), // Far  (z <= w)
+            ],
+        }
+    }
+
+    /// Returns `true` if the sphere intersects or lies inside the frustum.
+    #[inline]
+    pub fn intersects_sphere(&self, center: [f32; 3], radius: f32) -> bool {
+        for p in &self.planes {
+            let d = p[0] * center[0] + p[1] * center[1] + p[2] * center[2] + p[3];
+            if d < -radius {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if the axis-aligned bounding box intersects or lies inside the frustum.
+    #[inline]
+    pub fn intersects_aabb(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        for p in &self.planes {
+            let px = if p[0] >= 0.0 { max[0] } else { min[0] };
+            let py = if p[1] >= 0.0 { max[1] } else { min[1] };
+            let pz = if p[2] >= 0.0 { max[2] } else { min[2] };
+            if p[0] * px + p[1] * py + p[2] * pz + p[3] < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Switches between near LOD (`0`) and far LOD (`1`) with hysteresis band to reduce popping.
+#[inline]
+pub fn select_lod_with_hysteresis(prev_lod: u8, dist: f32, switch_dist: f32, hysteresis: f32) -> u8 {
+    let band = hysteresis.max(0.0);
+    if prev_lod == 0 {
+        if dist > switch_dist + band { 1 } else { 0 }
+    } else if dist < switch_dist - band {
+        0
+    } else {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,5 +315,30 @@ mod tests {
         // Point to the right (+Z when looking +X with Y-up) should have ndc_x > 0.
         let clip_r = vp.transform_point(Vec3::new(5.0, 0.6, 1.0));
         assert!(clip_r[0] / clip_r[3] > 0.0);
+    }
+
+    #[test]
+    fn frustum_culling_accepts_visible_and_rejects_behind_or_outside() {
+        let eye = Vec3::new(0.0, 1.0, 0.0);
+        let view = Mat4::look_to_rh(eye, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let proj = Mat4::perspective_rh_zo(68.0_f32.to_radians(), 16.0 / 9.0, 0.12, 50.0);
+        let fr = Frustum::from_vp(proj.mul(view));
+
+        assert!(fr.intersects_sphere([10.0, 1.0, 0.0], 0.5), "ahead center must be visible");
+        assert!(fr.intersects_aabb([8.0, 0.0, -2.0], [12.0, 3.0, 2.0]), "ahead box must be visible");
+        assert!(!fr.intersects_sphere([-10.0, 1.0, 0.0], 1.0), "behind camera must cull");
+        assert!(!fr.intersects_aabb([-30.0, 0.0, -2.0], [-16.0, 3.0, 2.0]), "behind chunk must cull");
+        assert!(!fr.intersects_sphere([80.0, 1.0, 0.0], 1.0), "beyond far plane must cull");
+        assert!(!fr.intersects_sphere([5.0, 1.0, 40.0], 1.0), "far off to side must cull");
+    }
+
+    #[test]
+    fn lod_hysteresis_prevents_popping_at_threshold() {
+        // Near -> far only past 24 + 3 = 27
+        assert_eq!(select_lod_with_hysteresis(0, 25.0, 24.0, 3.0), 0);
+        assert_eq!(select_lod_with_hysteresis(0, 27.5, 24.0, 3.0), 1);
+        // Far -> near only below 24 - 3 = 21
+        assert_eq!(select_lod_with_hysteresis(1, 23.0, 24.0, 3.0), 1);
+        assert_eq!(select_lod_with_hysteresis(1, 20.5, 24.0, 3.0), 0);
     }
 }

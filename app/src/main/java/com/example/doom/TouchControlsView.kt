@@ -124,11 +124,17 @@ class TouchControlsView(
         worstMs: Float,
         javaMb: Int,
         nativeMb: Int,
-        drawCalls: Int
+        drawCalls: Int,
+        triangles: Int
     ) {
         if (!perfEnabled) return
+        val triText = if (triangles >= 1000) {
+            String.format(java.util.Locale.US, "%.1fk", triangles / 1000.0f)
+        } else {
+            triangles.toString()
+        }
         val next1 = String.format(java.util.Locale.US, "%d FPS  AVG %.1fms  MAX %.1fms", fps, avgMs, worstMs)
-        val next2 = "MEM ${javaMb}+${nativeMb} MB  DRAWS $drawCalls"
+        val next2 = "MEM ${javaMb}+${nativeMb}MB  DC $drawCalls  TRI $triText"
         if (perfLine1 != next1 || perfLine2 != next2) {
             perfLine1 = next1
             perfLine2 = next2

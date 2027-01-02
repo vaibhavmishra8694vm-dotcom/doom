@@ -437,13 +437,13 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cy: i32) -> (Vec<Vertex>, Vec<u3
         }
     }
 
-    // Emit flat painted lane markings from RoadGraph clipped to this chunk (no z-fighting).
-    emit_road_lane_markings(&mut verts, &mut indices, world, cx, cy);
+    // Emit flat painted lane markings, zebra crossings, raised footpaths & curbs from RoadGraph.
+    emit_road_surfaces(&mut verts, &mut indices, world, cx, cy);
 
     (verts, indices)
 }
 
-fn emit_road_lane_markings(
+fn emit_road_surfaces(
     verts: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
     world: &World,
@@ -455,21 +455,39 @@ fn emit_road_lane_markings(
     let min_z = (cy * CHUNK_SIZE) as f32;
     let max_z = min_z + CHUNK_SIZE as f32;
     let y = crate::roads::LANE_MARK_Y;
+    let ch = crate::roads::CURB_HEIGHT;
+    let fw = crate::roads::FOOTPATH_WIDTH;
+    let s = UV_WORLD_SCALE;
+
     let dash_col = [0.95, 0.78, 0.18, 1.0];
     let edge_col = [0.88, 0.89, 0.86, 1.0];
+    let path_col = [0.68, 0.69, 0.72, 1.0];
+    let curb_col = [0.56, 0.57, 0.60, 1.0];
     let half_w = 0.055f32;
     let edge_hw = 0.045f32;
 
-    let emit_strip = |vs: &mut Vec<Vertex>, is: &mut Vec<u32>, x0: f32, z0: f32, x1: f32, z1: f32, col: [f32; 4]| {
-        if x1 <= x0 || z1 <= z0 {
+    let emit_flat = |vs: &mut Vec<Vertex>, is: &mut Vec<u32>, x0: f32, z0: f32, x1: f32, z1: f32, py: f32, col: [f32; 4]| {
+        let cx0 = x0.max(min_x);
+        let cx1 = x1.min(max_x);
+        let cz0 = z0.max(min_z);
+        let cz1 = z1.min(max_z);
+        if cx1 <= cx0 || cz1 <= cz0 {
             return;
         }
         push_quad_uv(
             vs, is,
-            [x0, y, z1], [x1, y, z1], [x1, y, z0], [x0, y, z0],
+            [cx0, py, cz1], [cx1, py, cz1], [cx1, py, cz0], [cx0, py, cz0],
             [0.0, 1.0, 0.0],
-            [0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0],
+            [cx0 * s, cz1 * s], [cx1 * s, cz1 * s], [cx1 * s, cz0 * s], [cx0 * s, cz0 * s],
             col, MAT_CONCRETE,
+        );
+    };
+
+    let emit_curb_wall = |vs: &mut Vec<Vertex>, is: &mut Vec<u32>, p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], n: [f32; 3]| {
+        push_quad_uv(
+            vs, is, p0, p1, p2, p3, n,
+            [0.0, 0.0], [1.0, 0.0], [1.0, 0.15], [0.0, 0.15],
+            curb_col, MAT_CONCRETE,
         );
     };
 
@@ -478,55 +496,107 @@ fn emit_road_lane_markings(
             continue;
         };
         let hw = e.width * 0.5;
+        let nhw_a = world.roads.node_half_width(e.from);
+        let nhw_b = world.roads.node_half_width(e.to);
+
         if (a.y - b.y).abs() < 1e-3 {
-            // Horizontal road along Z = a.y
-            let rx0 = a.x.min(b.x);
-            let rx1 = a.x.max(b.x);
+            let (left_n, right_n, nhw_l, nhw_r) = if a.x <= b.x { (a, b, nhw_a, nhw_b) } else { (b, a, nhw_b, nhw_a) };
+            let span_x0 = left_n.x + nhw_l;
+            let span_x1 = right_n.x - nhw_r;
             let edge_z_off = (hw - 0.16).max(0.2);
-            // Solid white edge lines clipped to chunk and outside intersections
-            let sx0 = (rx0 + world.roads.node_half_width(e.from).max(world.roads.node_half_width(e.to))).max(min_x);
-            let sx1 = (rx1 - world.roads.node_half_width(e.from).max(world.roads.node_half_width(e.to))).min(max_x);
-            if a.y - edge_z_off >= min_z && a.y - edge_z_off <= max_z {
-                emit_strip(verts, indices, sx0, a.y - edge_z_off - edge_hw, sx1, a.y - edge_z_off + edge_hw, edge_col);
-            }
-            if a.y + edge_z_off >= min_z && a.y + edge_z_off <= max_z {
-                emit_strip(verts, indices, sx0, a.y + edge_z_off - edge_hw, sx1, a.y + edge_z_off + edge_hw, edge_col);
-            }
-            // Dashed yellow centerline
-            if a.y >= min_z && a.y <= max_z {
-                let mut t = rx0 + 2.0;
-                while t + 1.1 <= rx1 - 2.0 {
-                    let dx0 = t.max(min_x);
-                    let dx1 = (t + 1.1).min(max_x);
-                    if dx1 > dx0 && !world.roads.inside_intersection((dx0 + dx1) * 0.5, a.y, 0.25) {
-                        emit_strip(verts, indices, dx0, a.y - half_w, dx1, a.y + half_w, dash_col);
+
+            // Solid white edge lines
+            emit_flat(verts, indices, span_x0, a.y - edge_z_off - edge_hw, span_x1, a.y - edge_z_off + edge_hw, y, edge_col);
+            emit_flat(verts, indices, span_x0, a.y + edge_z_off - edge_hw, span_x1, a.y + edge_z_off + edge_hw, y, edge_col);
+
+            // Zebra crossings at each junction approach
+            for (zx0, zx1) in [(span_x0 + 0.12, span_x0 + 0.72), (span_x1 - 0.72, span_x1 - 0.12)] {
+                if zx1 > zx0 {
+                    let stripe_n = 5;
+                    let step = (e.width - 0.40) / stripe_n as f32;
+                    for si in 0..stripe_n {
+                        let sz = a.y - hw + 0.20 + si as f32 * step;
+                        emit_flat(verts, indices, zx0, sz, zx1, sz + step * 0.52, y, edge_col);
                     }
-                    t += 2.2;
+                }
+            }
+
+            // Dashed yellow centerline (stops before zebra crossings)
+            let mut t = span_x0 + 1.1;
+            while t + 1.1 <= span_x1 - 1.1 {
+                emit_flat(verts, indices, t, a.y - half_w, t + 1.1, a.y + half_w, y, dash_col);
+                t += 2.2;
+            }
+
+            // Raised footpaths + curb walls along north & south edges
+            let cx0 = span_x0.max(min_x);
+            let cx1 = span_x1.min(max_x);
+            if cx1 > cx0 {
+                // North footpath (z in [a.y - hw - fw, a.y - hw])
+                emit_flat(verts, indices, span_x0, a.y - hw - fw, span_x1, a.y - hw, ch, path_col);
+                if a.y - hw >= min_z && a.y - hw <= max_z {
+                    emit_curb_wall(verts, indices, [cx0, 0.0, a.y - hw], [cx1, 0.0, a.y - hw], [cx1, ch, a.y - hw], [cx0, ch, a.y - hw], [0.0, 0.0, 1.0]);
+                }
+                // South footpath (z in [a.y + hw, a.y + hw + fw])
+                emit_flat(verts, indices, span_x0, a.y + hw, span_x1, a.y + hw + fw, ch, path_col);
+                if a.y + hw >= min_z && a.y + hw <= max_z {
+                    emit_curb_wall(verts, indices, [cx1, 0.0, a.y + hw], [cx0, 0.0, a.y + hw], [cx0, ch, a.y + hw], [cx1, ch, a.y + hw], [0.0, 0.0, -1.0]);
                 }
             }
         } else if (a.x - b.x).abs() < 1e-3 {
-            // Vertical road along X = a.x
-            let rz0 = a.y.min(b.y);
-            let rz1 = a.y.max(b.y);
+            let (top_n, bot_n, nhw_t, nhw_b) = if a.y <= b.y { (a, b, nhw_a, nhw_b) } else { (b, a, nhw_b, nhw_a) };
+            let span_z0 = top_n.y + nhw_t;
+            let span_z1 = bot_n.y - nhw_b;
             let edge_x_off = (hw - 0.16).max(0.2);
-            let sz0 = (rz0 + world.roads.node_half_width(e.from).max(world.roads.node_half_width(e.to))).max(min_z);
-            let sz1 = (rz1 - world.roads.node_half_width(e.from).max(world.roads.node_half_width(e.to))).min(max_z);
-            if a.x - edge_x_off >= min_x && a.x - edge_x_off <= max_x {
-                emit_strip(verts, indices, a.x - edge_x_off - edge_hw, sz0, a.x - edge_x_off + edge_hw, sz1, edge_col);
-            }
-            if a.x + edge_x_off >= min_x && a.x + edge_x_off <= max_x {
-                emit_strip(verts, indices, a.x + edge_x_off - edge_hw, sz0, a.x + edge_x_off + edge_hw, sz1, edge_col);
-            }
-            if a.x >= min_x && a.x <= max_x {
-                let mut t = rz0 + 2.0;
-                while t + 1.1 <= rz1 - 2.0 {
-                    let dz0 = t.max(min_z);
-                    let dz1 = (t + 1.1).min(max_z);
-                    if dz1 > dz0 && !world.roads.inside_intersection(a.x, (dz0 + dz1) * 0.5, 0.25) {
-                        emit_strip(verts, indices, a.x - half_w, dz0, a.x + half_w, dz1, dash_col);
+
+            emit_flat(verts, indices, a.x - edge_x_off - edge_hw, span_z0, a.x - edge_x_off + edge_hw, span_z1, y, edge_col);
+            emit_flat(verts, indices, a.x + edge_x_off - edge_hw, span_z0, a.x + edge_x_off + edge_hw, span_z1, y, edge_col);
+
+            // Zebra crossings
+            for (zz0, zz1) in [(span_z0 + 0.12, span_z0 + 0.72), (span_z1 - 0.72, span_z1 - 0.12)] {
+                if zz1 > zz0 {
+                    let stripe_n = 5;
+                    let step = (e.width - 0.40) / stripe_n as f32;
+                    for si in 0..stripe_n {
+                        let sx = a.x - hw + 0.20 + si as f32 * step;
+                        emit_flat(verts, indices, sx, zz0, sx + step * 0.52, zz1, y, edge_col);
                     }
-                    t += 2.2;
                 }
+            }
+
+            let mut t = span_z0 + 1.1;
+            while t + 1.1 <= span_z1 - 1.1 {
+                emit_flat(verts, indices, a.x - half_w, t, a.x + half_w, t + 1.1, y, dash_col);
+                t += 2.2;
+            }
+
+            let cz0 = span_z0.max(min_z);
+            let cz1 = span_z1.min(max_z);
+            if cz1 > cz0 {
+                // West footpath
+                emit_flat(verts, indices, a.x - hw - fw, span_z0, a.x - hw, span_z1, ch, path_col);
+                if a.x - hw >= min_x && a.x - hw <= max_x {
+                    emit_curb_wall(verts, indices, [a.x - hw, 0.0, cz1], [a.x - hw, 0.0, cz0], [a.x - hw, ch, cz0], [a.x - hw, ch, cz1], [1.0, 0.0, 0.0]);
+                }
+                // East footpath
+                emit_flat(verts, indices, a.x + hw, span_z0, a.x + hw + fw, span_z1, ch, path_col);
+                if a.x + hw >= min_x && a.x + hw <= max_x {
+                    emit_curb_wall(verts, indices, [a.x + hw, 0.0, cz0], [a.x + hw, 0.0, cz1], [a.x + hw, ch, cz1], [a.x + hw, ch, cz0], [-1.0, 0.0, 0.0]);
+                }
+            }
+        }
+    }
+
+    // 4 non-overlapping raised footpath corner pads at every intersection node
+    for n in &world.roads.nodes {
+        let hw = world.roads.node_half_width(n.id);
+        for sx in [-1.0f32, 1.0f32] {
+            for sz in [-1.0f32, 1.0f32] {
+                let x0 = if sx < 0.0 { n.x - hw - fw } else { n.x + hw };
+                let x1 = x0 + fw;
+                let z0 = if sz < 0.0 { n.y - hw - fw } else { n.y + hw };
+                let z1 = z0 + fw;
+                emit_flat(verts, indices, x0, z0, x1, z1, ch, path_col);
             }
         }
     }
@@ -656,6 +726,54 @@ pub fn build_dynamic_mesh(game: &Game, verts: &mut Vec<Vertex>, indices: &mut Ve
                 push_prism(verts, indices, x, z, 0.0, 0.09, 0.34, 0.26, 6, [0.68, 0.18, 0.18, 1.0], true);
                 tag_mat_range(verts, ps, MAT_GROUND);
             }
+        }
+    }
+
+    // 2b. Traffic signals at 3-way/4-way junctions (high-detail near, low-poly LOD far)
+    for pole in game.world.roads.signal_poles() {
+        let d2 = (pole.x - px).powi(2) + (pole.y - py).powi(2);
+        if d2 > cull_d2 {
+            continue;
+        }
+        let color = game.world.roads.pole_color_at(pole, game.time);
+        let base_y = crate::roads::CURB_HEIGHT;
+        let top_y = crate::roads::SIGNAL_POLE_HEIGHT;
+        let pole_col = [0.22, 0.24, 0.27, 1.0];
+        let house_col = [0.10, 0.11, 0.13, 1.0];
+        let dim = [0.12, 0.10, 0.10, 1.0];
+        let red_c = if color == crate::roads::SignalColor::Red { [1.0, 0.16, 0.10, 0.0] } else { dim };
+        let yel_c = if color == crate::roads::SignalColor::Yellow { [1.0, 0.78, 0.12, 0.0] } else { dim };
+        let grn_c = if color == crate::roads::SignalColor::Green { [0.14, 1.0, 0.34, 0.0] } else { dim };
+
+        let ss = verts.len();
+        if d2 <= crate::roads::SIGNAL_LOD_DIST * crate::roads::SIGNAL_LOD_DIST {
+            // Near: round pole + arm + housing + 3 emissive lamps
+            push_prism(verts, indices, pole.x, pole.y, base_y, top_y, 0.065, 0.055, 6, pole_col, true);
+            let hx = pole.x + pole.dir_x * 0.26;
+            let hz = pole.y + pole.dir_y * 0.26;
+            let ax0 = pole.x.min(hx) - 0.03;
+            let ax1 = pole.x.max(hx) + 0.03;
+            let az0 = pole.y.min(hz) - 0.03;
+            let az1 = pole.y.max(hz) + 0.03;
+            push_box_closed(verts, indices, ax0, ax1, top_y - 0.12, top_y - 0.05, az0, az1, pole_col);
+            push_box_closed(verts, indices, hx - 0.09, hx + 0.09, top_y - 0.56, top_y - 0.02, hz - 0.09, hz + 0.09, house_col);
+            tag_mat_range(verts, ss, MAT_METAL);
+
+            let ls = verts.len();
+            push_box_closed(verts, indices, hx - 0.06, hx + 0.06, top_y - 0.18, top_y - 0.08, hz - 0.105, hz + 0.105, red_c);
+            push_box_closed(verts, indices, hx - 0.06, hx + 0.06, top_y - 0.34, top_y - 0.24, hz - 0.105, hz + 0.105, yel_c);
+            push_box_closed(verts, indices, hx - 0.06, hx + 0.06, top_y - 0.50, top_y - 0.40, hz - 0.105, hz + 0.105, grn_c);
+            tag_mat_range(verts, ls, MAT_METAL);
+        } else {
+            // Far LOD: slim box pole + single active emissive beacon cube
+            push_box_closed(verts, indices, pole.x - 0.055, pole.x + 0.055, base_y, top_y - 0.22, pole.y - 0.055, pole.y + 0.055, pole_col);
+            let active_c = match color {
+                crate::roads::SignalColor::Red => red_c,
+                crate::roads::SignalColor::Yellow => yel_c,
+                crate::roads::SignalColor::Green => grn_c,
+            };
+            push_box_closed(verts, indices, pole.x - 0.10, pole.x + 0.10, top_y - 0.26, top_y, pole.y - 0.10, pole.y + 0.10, active_c);
+            tag_mat_range(verts, ss, MAT_METAL);
         }
     }
 

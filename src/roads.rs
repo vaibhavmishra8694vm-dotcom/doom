@@ -4,8 +4,45 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::math::Rng;
 
-/// World-space vertical offset for painted lane markings (flat visually, zero z-fighting on mobile).
+/// World-space vertical offset for painted lane markings & zebra stripes (zero z-fighting on mobile).
 pub const LANE_MARK_Y: f32 = 0.012;
+/// Raised footpath height (well below physics MAX_STEP_HEIGHT=0.22 so walking curbs is smooth).
+pub const CURB_HEIGHT: f32 = 0.08;
+/// Width of raised footpaths flanking roads (Step 13 buildings sit behind this).
+pub const FOOTPATH_WIDTH: f32 = 0.90;
+pub const SIGNAL_POLE_RADIUS: f32 = 0.09;
+pub const SIGNAL_POLE_HEIGHT: f32 = 2.15;
+pub const SIGNAL_POLE_OFFSET: f32 = 0.35;
+pub const SIGNAL_LOD_DIST: f32 = 22.0;
+
+pub const SIGNAL_GREEN_SECS: f32 = 7.0;
+pub const SIGNAL_YELLOW_SECS: f32 = 2.0;
+pub const SIGNAL_ALL_RED_SECS: f32 = 1.0;
+pub const SIGNAL_CYCLE_SECS: f32 = (SIGNAL_GREEN_SECS + SIGNAL_YELLOW_SECS + SIGNAL_ALL_RED_SECS) * 2.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalColor {
+    Red,
+    Yellow,
+    Green,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalAxis {
+    NorthSouth,
+    EastWest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SignalPole {
+    pub node_id: u32,
+    pub x: f32,
+    pub y: f32,
+    /// Facing direction into the intersection (`+1`/`-1` along X/Z).
+    pub dir_x: f32,
+    pub dir_y: f32,
+    pub axis: SignalAxis,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoadNode {
@@ -99,6 +136,89 @@ impl RoadGraph {
             .or_else(|| self.nodes.iter().copied().find(|n| n.id == id))
     }
 
+    /// Number of road edges meeting `node_id`.
+    pub fn node_degree(&self, node_id: u32) -> usize {
+        self.edges
+            .iter()
+            .filter(|e| e.from == node_id || e.to == node_id)
+            .count()
+    }
+
+    /// Returns `true` for intersections controlled by traffic signals (3-way or 4-way junctions).
+    #[inline]
+    pub fn is_signal_node(&self, node_id: u32) -> bool {
+        self.node_degree(node_id) >= 3
+    }
+
+    /// Deterministic per-junction phase offset (for green-wave feel without conflicting greens).
+    #[inline]
+    pub fn signal_phase_offset(&self, node_id: u32) -> f32 {
+        (node_id as f32 * 5.0) % SIGNAL_CYCLE_SECS
+    }
+
+    /// Returns `(ns_color, ew_color)` at `time_sec` for traffic signals & future traffic AI.
+    /// Guarantees NS and EW are never simultaneously Green or Yellow.
+    pub fn signal_colors_at(&self, node_id: u32, time_sec: f32) -> (SignalColor, SignalColor) {
+        let t = (time_sec + self.signal_phase_offset(node_id)).rem_euclid(SIGNAL_CYCLE_SECS);
+        let ns_g = SIGNAL_GREEN_SECS;
+        let ns_y = ns_g + SIGNAL_YELLOW_SECS;
+        let r1 = ns_y + SIGNAL_ALL_RED_SECS;
+        let ew_g = r1 + SIGNAL_GREEN_SECS;
+        let ew_y = ew_g + SIGNAL_YELLOW_SECS;
+        if t < ns_g {
+            (SignalColor::Green, SignalColor::Red)
+        } else if t < ns_y {
+            (SignalColor::Yellow, SignalColor::Red)
+        } else if t < r1 {
+            (SignalColor::Red, SignalColor::Red)
+        } else if t < ew_g {
+            (SignalColor::Red, SignalColor::Green)
+        } else if t < ew_y {
+            (SignalColor::Red, SignalColor::Yellow)
+        } else {
+            (SignalColor::Red, SignalColor::Red)
+        }
+    }
+
+    /// Returns the signal color governing a given pole's axis at `time_sec`.
+    #[inline]
+    pub fn pole_color_at(&self, pole: SignalPole, time_sec: f32) -> SignalColor {
+        let (ns, ew) = self.signal_colors_at(pole.node_id, time_sec);
+        match pole.axis {
+            SignalAxis::NorthSouth => ns,
+            SignalAxis::EastWest => ew,
+        }
+    }
+
+    /// Places two diagonal traffic-light poles cleanly on footpath corners at each signalized junction.
+    pub fn signal_poles(&self) -> Vec<SignalPole> {
+        let mut poles = Vec::new();
+        for n in &self.nodes {
+            if !self.is_signal_node(n.id) {
+                continue;
+            }
+            let off = self.node_half_width(n.id) + SIGNAL_POLE_OFFSET;
+            // Corner (-, -) controls NS approach; corner (+, +) controls EW approach.
+            poles.push(SignalPole {
+                node_id: n.id,
+                x: n.x - off,
+                y: n.y - off,
+                dir_x: 1.0,
+                dir_y: 0.0,
+                axis: SignalAxis::NorthSouth,
+            });
+            poles.push(SignalPole {
+                node_id: n.id,
+                x: n.x + off,
+                y: n.y + off,
+                dir_x: 0.0,
+                dir_y: -1.0,
+                axis: SignalAxis::EastWest,
+            });
+        }
+        poles
+    }
+
     /// Maximum half-width of any edge meeting `node_id` (used for seamless intersection pads).
     pub fn node_half_width(&self, node_id: u32) -> f32 {
         let mut hw = 0.0f32;
@@ -138,6 +258,22 @@ impl RoadGraph {
             }
         }
         false
+    }
+
+    /// Returns `true` if `(wx, wy)` lies on a raised footpath (outside drivable road, within `FOOTPATH_WIDTH`).
+    #[inline]
+    pub fn is_footpath_point(&self, wx: f32, wy: f32) -> bool {
+        !self.contains_point(wx, wy, 0.0) && self.contains_point(wx, wy, FOOTPATH_WIDTH)
+    }
+
+    /// Exact curb elevation under `(wx, wy)` (`CURB_HEIGHT` on footpath, `0.0` on road or bare ground).
+    #[inline]
+    pub fn curb_height_at(&self, wx: f32, wy: f32) -> f32 {
+        if self.is_footpath_point(wx, wy) {
+            CURB_HEIGHT
+        } else {
+            0.0
+        }
     }
 
     /// Exact tile classification using tile center `(tx + 0.5, ty + 0.5)`.
@@ -263,5 +399,47 @@ mod tests {
         assert!(!world.is_solid(3.5, 8.5));
         assert!(!world.roads.contains_point(3.5, 8.5, 0.0));
         assert!(world.roads.contains_point(8.5, 8.5, 0.0));
+    }
+
+    #[test]
+    fn signal_timing_never_has_conflicting_greens() {
+        let g = RoadGraph::generate_test_district(77);
+        let sig_nodes: Vec<u32> = g.nodes.iter().map(|n| n.id).filter(|&id| g.is_signal_node(id)).collect();
+        assert!(!sig_nodes.is_empty(), "district must have signalized junctions");
+        for nid in sig_nodes {
+            let mut saw_r = false;
+            let mut saw_y = false;
+            let mut saw_g = false;
+            for step in 0..400 {
+                let t = step as f32 * 0.1;
+                let (ns, ew) = g.signal_colors_at(nid, t);
+                // Never allow both directions to be Green or Yellow simultaneously.
+                assert!(
+                    !(ns != SignalColor::Red && ew != SignalColor::Red),
+                    "conflicting signal at node {nid} t={t}: ns={ns:?} ew={ew:?}"
+                );
+                if ns == SignalColor::Red { saw_r = true; }
+                if ns == SignalColor::Yellow { saw_y = true; }
+                if ns == SignalColor::Green { saw_g = true; }
+            }
+            assert!(saw_r && saw_y && saw_g, "node {nid} must cycle through R/Y/G");
+        }
+    }
+
+    #[test]
+    fn junction_geometry_footpaths_and_poles_clear_roads() {
+        let g = RoadGraph::generate_test_district(42);
+        let poles = g.signal_poles();
+        assert!(!poles.is_empty());
+        for p in poles {
+            assert!(!g.contains_point(p.x, p.y, 0.05), "signal pole on road: {p:?}");
+            assert!(g.is_footpath_point(p.x, p.y), "signal pole off footpath: {p:?}");
+            assert!((g.curb_height_at(p.x, p.y) - CURB_HEIGHT).abs() < 1e-5);
+        }
+        // Check road point never reports as footpath
+        assert!(!g.is_footpath_point(8.5, 8.5));
+        assert_eq!(g.curb_height_at(8.5, 8.5), 0.0);
+        // Edge shoulder outside main width is raised footpath
+        assert!(g.is_footpath_point(16.0, 8.5 + 1.5 + 0.4));
     }
 }

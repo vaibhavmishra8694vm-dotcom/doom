@@ -394,25 +394,6 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cy: i32) -> (Vec<Vertex>, Vec<u3
                         col, mat,
                     );
 
-                    // Raised stone sidewalk curb bordering street tiles (`DirtRoad`), skipped on door thresholds
-                    if matches!(tile.kind, TileKind::Empty) && !matches!(tile.floor, FloorTex::DirtRoad) {
-                        let curb = [0.72, 0.71, 0.74, 1.0];
-                        let cs = verts.len();
-                        if matches!(world.tile_at(wx, wy - 1).floor, FloorTex::DirtRoad) {
-                            push_box(&mut verts, &mut indices, x0, x1, 0.0, 0.055, z0, z0 + 0.08, curb);
-                        }
-                        if matches!(world.tile_at(wx, wy + 1).floor, FloorTex::DirtRoad) {
-                            push_box(&mut verts, &mut indices, x0, x1, 0.0, 0.055, z1 - 0.08, z1, curb);
-                        }
-                        if matches!(world.tile_at(wx - 1, wy).floor, FloorTex::DirtRoad) {
-                            push_box(&mut verts, &mut indices, x0, x0 + 0.08, 0.0, 0.055, z0, z1, curb);
-                        }
-                        if matches!(world.tile_at(wx + 1, wy).floor, FloorTex::DirtRoad) {
-                            push_box(&mut verts, &mut indices, x1 - 0.08, x1, 0.0, 0.055, z0, z1, curb);
-                        }
-                        tag_mat_range(&mut verts, cs, MAT_CONCRETE);
-                    }
-
                     // Trench lip walls down to recessed lava neighbors
                     let lip_col = [0.48, 0.36, 0.32, 1.0];
                     if matches!(world.tile_at(wx, wy - 1).kind, TileKind::Lava) {
@@ -456,7 +437,99 @@ pub fn build_chunk_mesh(world: &World, cx: i32, cy: i32) -> (Vec<Vertex>, Vec<u3
         }
     }
 
+    // Emit flat painted lane markings from RoadGraph clipped to this chunk (no z-fighting).
+    emit_road_lane_markings(&mut verts, &mut indices, world, cx, cy);
+
     (verts, indices)
+}
+
+fn emit_road_lane_markings(
+    verts: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    world: &World,
+    cx: i32,
+    cy: i32,
+) {
+    let min_x = (cx * CHUNK_SIZE) as f32;
+    let max_x = min_x + CHUNK_SIZE as f32;
+    let min_z = (cy * CHUNK_SIZE) as f32;
+    let max_z = min_z + CHUNK_SIZE as f32;
+    let y = crate::roads::LANE_MARK_Y;
+    let dash_col = [0.95, 0.78, 0.18, 1.0];
+    let edge_col = [0.88, 0.89, 0.86, 1.0];
+    let half_w = 0.055f32;
+    let edge_hw = 0.045f32;
+
+    let emit_strip = |vs: &mut Vec<Vertex>, is: &mut Vec<u32>, x0: f32, z0: f32, x1: f32, z1: f32, col: [f32; 4]| {
+        if x1 <= x0 || z1 <= z0 {
+            return;
+        }
+        push_quad_uv(
+            vs, is,
+            [x0, y, z1], [x1, y, z1], [x1, y, z0], [x0, y, z0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0],
+            col, MAT_CONCRETE,
+        );
+    };
+
+    for e in &world.roads.edges {
+        let (Some(a), Some(b)) = (world.roads.node(e.from), world.roads.node(e.to)) else {
+            continue;
+        };
+        let hw = e.width * 0.5;
+        if (a.y - b.y).abs() < 1e-3 {
+            // Horizontal road along Z = a.y
+            let rx0 = a.x.min(b.x);
+            let rx1 = a.x.max(b.x);
+            let edge_z_off = (hw - 0.16).max(0.2);
+            // Solid white edge lines clipped to chunk and outside intersections
+            let sx0 = (rx0 + world.roads.node_half_width(e.from).max(world.roads.node_half_width(e.to))).max(min_x);
+            let sx1 = (rx1 - world.roads.node_half_width(e.from).max(world.roads.node_half_width(e.to))).min(max_x);
+            if a.y - edge_z_off >= min_z && a.y - edge_z_off <= max_z {
+                emit_strip(verts, indices, sx0, a.y - edge_z_off - edge_hw, sx1, a.y - edge_z_off + edge_hw, edge_col);
+            }
+            if a.y + edge_z_off >= min_z && a.y + edge_z_off <= max_z {
+                emit_strip(verts, indices, sx0, a.y + edge_z_off - edge_hw, sx1, a.y + edge_z_off + edge_hw, edge_col);
+            }
+            // Dashed yellow centerline
+            if a.y >= min_z && a.y <= max_z {
+                let mut t = rx0 + 2.0;
+                while t + 1.1 <= rx1 - 2.0 {
+                    let dx0 = t.max(min_x);
+                    let dx1 = (t + 1.1).min(max_x);
+                    if dx1 > dx0 && !world.roads.inside_intersection((dx0 + dx1) * 0.5, a.y, 0.25) {
+                        emit_strip(verts, indices, dx0, a.y - half_w, dx1, a.y + half_w, dash_col);
+                    }
+                    t += 2.2;
+                }
+            }
+        } else if (a.x - b.x).abs() < 1e-3 {
+            // Vertical road along X = a.x
+            let rz0 = a.y.min(b.y);
+            let rz1 = a.y.max(b.y);
+            let edge_x_off = (hw - 0.16).max(0.2);
+            let sz0 = (rz0 + world.roads.node_half_width(e.from).max(world.roads.node_half_width(e.to))).max(min_z);
+            let sz1 = (rz1 - world.roads.node_half_width(e.from).max(world.roads.node_half_width(e.to))).min(max_z);
+            if a.x - edge_x_off >= min_x && a.x - edge_x_off <= max_x {
+                emit_strip(verts, indices, a.x - edge_x_off - edge_hw, sz0, a.x - edge_x_off + edge_hw, sz1, edge_col);
+            }
+            if a.x + edge_x_off >= min_x && a.x + edge_x_off <= max_x {
+                emit_strip(verts, indices, a.x + edge_x_off - edge_hw, sz0, a.x + edge_x_off + edge_hw, sz1, edge_col);
+            }
+            if a.x >= min_x && a.x <= max_x {
+                let mut t = rz0 + 2.0;
+                while t + 1.1 <= rz1 - 2.0 {
+                    let dz0 = t.max(min_z);
+                    let dz1 = (t + 1.1).min(max_z);
+                    if dz1 > dz0 && !world.roads.inside_intersection(a.x, (dz0 + dz1) * 0.5, 0.25) {
+                        emit_strip(verts, indices, a.x - half_w, dz0, a.x + half_w, dz1, dash_col);
+                    }
+                    t += 2.2;
+                }
+            }
+        }
+    }
 }
 
 /// Build dynamic 3D geometry: framed sliding doors, modular street props,

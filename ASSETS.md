@@ -20,7 +20,7 @@ Each material ships as `512×512` **ASTC 6×6** full mip chains (`.pbmip`, 10 le
 
 Runtime model: `assets/characters/player_soldier.glb` (copied to `app/src/main/assets/characters/player_soldier.glb`), built reproducibly in headless Blender 4.2.23 LTS + MPFB2 via [`scripts/build_player_character.py`](scripts/build_player_character.py).
 
-- **Stats**: `5,372,180` bytes (`5.12 MiB`), `10` meshes / `12` primitives, **`33,627` triangles**, **`53` bones** (`game_engine` rig), **`idle`** breathing/head-scan loop (`159` channels, `49` frames @ 24 fps = `2.0 s`), grounded height `1.688 m`, `12` embedded PNG textures (skin `1024×1024`, all other maps `512×512`).
+- **Stats**: `5,670,764` bytes (`5.41 MiB`), `10` meshes / `12` primitives, **`33,627` triangles**, **`53` bones** (`game_engine` rig), **`7` embedded clips** (`idle`, `walk`, `run`, `sprint`, `jump_start`, `fall`, `land`), grounded height `1.688 m`, `12` embedded PNG textures (skin `1024×1024`, all other maps `512×512`).
 - **Previews**: [`docs/player_character_preview_full.png`](docs/player_character_preview_full.png), [`docs/player_character_preview_bust.png`](docs/player_character_preview_bust.png).
 - **In-game credits**: All external components below are **CC0 1.0 Public Domain** (verified directly from each official pack's `packs/*.json` metadata). Under CC0 1.0, in-game attribution is **not legally required**.
 
@@ -37,6 +37,22 @@ Runtime model: `assets/characters/player_soldier.glb` (copied to `app/src/main/a
 | Combat boots | `toigo_ankle_boots_male` | `MargaretToigo` | http://www.makehumancommunity.org/node/1743 | `shoes01_cc0.zip` | CC0 1.0 Public Domain |
 | Tactical gloves | `toigo_gloves_short` | `MargaretToigo` | http://www.makehumancommunity.org/node/1852 | `gloves01_cc0.zip` | CC0 1.0 Public Domain |
 | Tactical plate carrier, straps, pouches, belt & hardware | `TacticalPlateCarrier` (`Vest_Olive`, `Vest_Coyote`, `Vest_Hardware`) | Project generated | [`scripts/build_player_character.py`](scripts/build_player_character.py) | Original procedural geometry | MIT / CC0-1.0 compatible |
+
+### Player Movement Animation Clips (Step 8/50)
+
+Retargeted reproducibly onto all 53 bones of `player_soldier.glb` (`Root` + horizontal `pelvis` motion locked to zero drift; virtual-T-pose world-space delta retargeting) via [`scripts/retarget_character_animations.py`](scripts/retarget_character_animations.py). Under CC0 1.0, in-game attribution is **not legally required**.
+
+| Embedded Clip | Source Clip | Duration | Author | Official Source URL | License |
+| --- | --- | --- | --- | --- | --- |
+| `idle` | Existing model clip (`idle`, breathing/head-scan) | `2.042 s` | Project generated | [`scripts/build_player_character.py`](scripts/build_player_character.py) | MIT / CC0-1.0 compatible |
+| `walk` | `Walk_Loop` | `1.333 s` | Quaternius | https://quaternius.itch.io/universal-animation-library | CC0 1.0 Public Domain |
+| `run` | `Jog_Fwd_Loop` | `0.933 s` | Quaternius | https://quaternius.itch.io/universal-animation-library | CC0 1.0 Public Domain |
+| `sprint` | `Sprint_Loop` | `0.667 s` | Quaternius | https://quaternius.itch.io/universal-animation-library | CC0 1.0 Public Domain |
+| `jump_start` | `Jump_Start` (trimmed `0.00–0.34 s` takeoff) | `0.340 s` | Quaternius | https://quaternius.itch.io/universal-animation-library | CC0 1.0 Public Domain |
+| `fall` | `Jump_Loop` | `2.500 s` | Quaternius | https://quaternius.itch.io/universal-animation-library | CC0 1.0 Public Domain |
+| `land` | `Jump_Land` (trimmed `0.00–0.76 s` absorb/recover) | `0.760 s` | Quaternius | https://quaternius.itch.io/universal-animation-library | CC0 1.0 Public Domain |
+
+Source GLB downloaded from Quaternius's CC0 Universal Animation Library (`AnimationLibrary.glb` mirror at `https://github.com/norio/ecctrl-vrm/blob/main/public/AnimationLibrary.glb`; official pack page: https://quaternius.com/packs/universalanimationlibrary.html).
 
 ## Modular 3D Buildings & Street Props
 

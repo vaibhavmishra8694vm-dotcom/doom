@@ -181,6 +181,7 @@ class DoomGameView(
         if (surfaceReady) {
             NativeBridge.nativeSetQuality(currentQuality)
             PbrTextureLoader.loadAll(context)
+            CharacterLoader.load(context)
         }
         val stats = NativeBridge.nativeGetHudStats()
         post {
@@ -198,6 +199,7 @@ class DoomGameView(
                 if (surfaceReady) {
                     NativeBridge.nativeSetQuality(currentQuality)
                     PbrTextureLoader.loadAll(context)
+                    CharacterLoader.load(context)
                 }
             } else {
                 NativeBridge.nativeResizeSurface(width, height)

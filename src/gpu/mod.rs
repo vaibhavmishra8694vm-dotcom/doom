@@ -9,6 +9,7 @@
 //! - HUD is strictly composited *after* tone mapping
 
 pub mod buildings;
+pub mod character;
 pub mod ibl;
 pub mod mat4;
 pub mod mesh;
@@ -23,6 +24,7 @@ use wgpu::util::DeviceExt;
 use crate::entities::WeaponKind;
 use crate::game::Game;
 use crate::types::ScreenMode;
+use character::CharacterRenderer;
 use ibl::{biome_exposure, biome_index, biome_sun_color, biome_sun_dir, srgb_u32_to_linear, IblSet};
 use mat4::{Mat4, Vec3};
 use mesh::{build_chunk_mesh, build_dynamic_mesh, Vertex};
@@ -351,6 +353,7 @@ pub struct GpuRenderer {
     pbr: MaterialTextureSet,
     material_view: MaterialView,
     shadows: ShadowSystem,
+    character: CharacterRenderer,
     post_bgl: wgpu::BindGroupLayout,
     post_sampler: wgpu::Sampler,
     bright_buf: wgpu::Buffer,
@@ -885,6 +888,38 @@ impl GpuRenderer {
             None
         };
 
+        let initial_char = {
+            #[cfg(not(target_os = "android"))]
+            {
+                match std::fs::read("assets/characters/character-soldier.glb") {
+                    Ok(glb) => {
+                        let tex = std::fs::read("assets/characters/Textures/colormap.png").ok();
+                        match character::load_character_glb(&glb, tex.as_deref()) {
+                            Ok(asset) => asset,
+                            Err(e) => character::placeholder_character(&e),
+                        }
+                    }
+                    Err(e) => character::placeholder_character(&format!(
+                        "missing assets/characters/character-soldier.glb: {e}"
+                    )),
+                }
+            }
+            #[cfg(target_os = "android")]
+            {
+                character::placeholder_character("waiting for Android asset load")
+            }
+        };
+        let character = CharacterRenderer::new(
+            &device,
+            &queue,
+            &globals_bgl,
+            &ibl.bgl,
+            &shadows.scene_bgl,
+            shadows.depth_format(),
+            hdr_format,
+            initial_char,
+        );
+
         Ok(Self {
             instance,
             adapter,
@@ -907,6 +942,7 @@ impl GpuRenderer {
             pbr,
             material_view: MaterialView::Final,
             shadows,
+            character,
             post_bgl,
             post_sampler,
             bright_buf,
@@ -1142,6 +1178,43 @@ impl GpuRenderer {
 
     pub fn shadow_status_name(&self) -> &'static str {
         self.shadows.status_name()
+    }
+
+    pub fn load_character_bytes(&mut self, glb_bytes: &[u8], tex_png: Option<&[u8]>) -> Result<(), String> {
+        match character::load_character_glb(glb_bytes, tex_png) {
+            Ok(asset) => {
+                self.character.set_asset(&self.device, &self.queue, asset);
+                Ok(())
+            }
+            Err(e) => {
+                self.character
+                    .set_asset(&self.device, &self.queue, character::placeholder_character(&e));
+                Err(e)
+            }
+        }
+    }
+
+    pub fn set_character_placeholder(&mut self, reason: &str) {
+        self.character
+            .set_asset(&self.device, &self.queue, character::placeholder_character(reason));
+    }
+
+    pub fn place_character_in_front(&mut self, game: &Game) {
+        let (cam_x, cam_z, yaw) = if game.screen_mode == ScreenMode::Title {
+            let sway = (game.time * 0.28).sin() * 0.34;
+            (
+                3.6 + (game.time * 0.18).sin() * 0.4,
+                8.5 + (game.time * 0.14).cos() * 0.5,
+                sway,
+            )
+        } else {
+            (game.player.x, game.player.y, game.player.angle)
+        };
+        self.character.place_in_front(cam_x, cam_z, yaw);
+    }
+
+    pub fn character_status_name(&self) -> &'static str {
+        self.character.status_name()
     }
 
     pub fn set_quality(&mut self, preset: QualityPreset) {
@@ -1417,12 +1490,14 @@ impl GpuRenderer {
             self.material_view == MaterialView::Final,
         );
 
+        let render_char = self.character.prepare(&self.queue, game.time);
+
         let ibl_bg = &self.ibl.biome_groups[biome_index(biome)];
         let depth_view = &self.depth_target.as_ref().unwrap().view;
         let cull_dist = spec.draw_distance + 8.0;
         let mut draw_calls: u32 = 0;
 
-        // 0. Cascaded directional sun/moon shadow depth passes (buildings, doors, props, barrels, trees, enemies)
+        // 0. Cascaded directional sun/moon shadow depth passes (buildings, doors, props, barrels, trees, enemies, player char)
         if render_shadows {
             if let Some(shadow_pipe) = self.shadows.pipeline() {
                 for ci in 0..self.shadows.spec.count {
@@ -1460,6 +1535,9 @@ impl GpuRenderer {
                             spass.draw_indexed(0..self.dyn_indices.len() as u32, 0, 0..1);
                             draw_calls += 1;
                         }
+                    }
+                    if render_char {
+                        draw_calls += self.character.draw_shadow(&mut spass, vp_bg);
                     }
                 }
             }
@@ -1533,6 +1611,15 @@ impl GpuRenderer {
                     rpass.draw_indexed(0..self.dyn_indices.len() as u32, 0, 0..1);
                     draw_calls += 1;
                 }
+            }
+
+            if render_char {
+                draw_calls += self.character.draw_scene(
+                    &mut rpass,
+                    &self.globals_bg,
+                    ibl_bg,
+                    &self.shadows.scene_bg,
+                );
             }
 
             self.last_draw_calls = draw_calls;

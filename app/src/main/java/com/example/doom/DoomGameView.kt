@@ -29,6 +29,8 @@ class DoomGameView(
     @Volatile
     private var surfaceReady = false
     @Volatile
+    private var fatalRenderError = false
+    @Volatile
     private var lastMode = -1
     @Volatile
     private var perfOverlayEnabled = false
@@ -70,7 +72,7 @@ class DoomGameView(
     }
 
     fun startLoop() {
-        if (running) return
+        if (running || fatalRenderError) return
         running = true
         renderThread = Thread({ runLoop() }, "DoomWgpuRenderThread").apply { start() }
     }
@@ -103,7 +105,7 @@ class DoomGameView(
         var frameSumNs = 0L
         var frameWorstNs = 0L
 
-        while (running) {
+        while (running && !fatalRenderError) {
             val targetFrameNs = if (fpsCap30) 33_333_333L else 16_666_667L
             val now = System.nanoTime()
             val dt = ((now - lastNs) / 1_000_000_000.0f).coerceIn(0.001f, 0.05f)
@@ -121,6 +123,16 @@ class DoomGameView(
             val frameStartNs = System.nanoTime()
             val mode = NativeBridge.nativeStepAndRenderGpu(dt)
             val frameWorkNs = System.nanoTime() - frameStartNs
+
+            // Negative sentinel means Rust caught a render panic or fatal wgpu error and
+            // poisoned/detached the renderer. Stop immediately and show the FIRST error.
+            if (mode < 0) {
+                fatalRenderError = true
+                surfaceReady = false
+                running = false
+                checkRustPanic()
+                break
+            }
 
             if (mode != lastMode) {
                 lastMode = mode
@@ -187,6 +199,10 @@ class DoomGameView(
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        if (fatalRenderError) {
+            checkRustPanic()
+            return
+        }
         val frame = holder.surfaceFrame
         val w = frame.width().coerceAtLeast(1)
         val h = frame.height().coerceAtLeast(1)
@@ -207,6 +223,10 @@ class DoomGameView(
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (fatalRenderError) {
+            checkRustPanic()
+            return
+        }
         if (width > 0 && height > 0) {
             if (!surfaceReady) {
                 val status = NativeBridge.nativeAttachSurface(holder.surface, width, height)

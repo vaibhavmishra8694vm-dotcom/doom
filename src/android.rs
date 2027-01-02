@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe, PanicHookInfo};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
 
 use jni::objects::{JByteArray, JClass, JObject, JString};
@@ -64,7 +65,11 @@ impl Drop for AndroidState {
     }
 }
 
+const RENDER_ERROR_SENTINEL: jint = -1;
+
 static PANIC_HOOK_ONCE: Once = Once::new();
+static FIRST_PANIC_LATCHED: AtomicBool = AtomicBool::new(false);
+static RENDER_POISONED: AtomicBool = AtomicBool::new(false);
 static LAST_RUST_PANIC: Mutex<Option<String>> = Mutex::new(None);
 static ANDROID_STATE: Mutex<Option<AndroidState>> = Mutex::new(None);
 static ANDROID_INPUT: Mutex<InputState> = Mutex::new(InputState {
@@ -137,9 +142,17 @@ fn format_panic_info(info: &PanicHookInfo<'_>) -> String {
 }
 
 fn record_rust_panic(msg: String) {
-    log_error(&msg);
-    let mut slot = LAST_RUST_PANIC.lock().unwrap_or_else(|e| e.into_inner());
-    *slot = Some(msg);
+    // Always log to logcat, but keep ONLY the FIRST panic so secondary errors
+    // (like "Surface image is already acquired") never overwrite the root cause.
+    if !FIRST_PANIC_LATCHED.swap(true, Ordering::AcqRel) {
+        log_error(&format!("FIRST PANIC: {msg}"));
+        let mut slot = LAST_RUST_PANIC.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(msg);
+        }
+    } else {
+        log_error(&format!("SECONDARY PANIC (ignored for dialog): {msg}"));
+    }
 }
 
 fn install_panic_hook() {
@@ -153,6 +166,35 @@ fn install_panic_hook() {
 fn take_last_panic_string() -> String {
     let mut slot = LAST_RUST_PANIC.lock().unwrap_or_else(|e| e.into_inner());
     slot.take().unwrap_or_default()
+}
+
+fn reset_panic_latch_for_tests_or_init() {
+    RENDER_POISONED.store(false, Ordering::Release);
+    FIRST_PANIC_LATCHED.store(false, Ordering::Release);
+    let mut slot = LAST_RUST_PANIC.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = None;
+}
+
+/// Latch the first error, poison rendering so future frames stop immediately, and safely detach
+/// the old renderer/surface (dropping `gpu` before `window`).
+fn poison_renderer_with_error(state: &mut AndroidState, err: String) {
+    let full = if let Some(gpu) = state.gpu.as_ref() {
+        let gpu_first = gpu.first_gpu_error();
+        let ctx = gpu.debug_context();
+        match gpu_first {
+            Some(first) if first != err => format!("{first}\nFollow-up: {err}\nState: {ctx}"),
+            _ => format!("{err}\nState: {ctx}"),
+        }
+    } else {
+        err
+    };
+    record_rust_panic(full);
+    RENDER_POISONED.store(true, Ordering::Release);
+    if let Some(gpu) = &mut state.gpu {
+        gpu.detach_surface();
+    }
+    state.gpu = None;
+    state.window = None;
 }
 
 /// Prevent any Rust panic from unwinding across the JNI boundary.
@@ -171,11 +213,7 @@ where
             } else {
                 "non-string panic".to_string()
             };
-            let existing = LAST_RUST_PANIC
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some();
-            if !existing {
+            if !FIRST_PANIC_LATCHED.load(Ordering::Acquire) {
                 record_rust_panic(format!("Rust panic caught in {fn_name}: {detail}"));
             } else {
                 log_error(&format!("Caught unwinding panic at JNI boundary in {fn_name}"));
@@ -204,6 +242,7 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeInit(
     seed: jlong,
 ) {
     jni_guard("nativeInit", (), || {
+        reset_panic_latch_for_tests_or_init();
         let mut input = lock_input();
         *input = InputState::default();
         drop(input);
@@ -453,7 +492,10 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeStepAndRenderGpu
     _class: JClass<'_>,
     dt: jfloat,
 ) -> jint {
-    jni_guard("nativeStepAndRenderGpu", ScreenMode::Paused as jint, || {
+    if RENDER_POISONED.load(Ordering::Acquire) {
+        return RENDER_ERROR_SENTINEL;
+    }
+    let res = jni_guard("nativeStepAndRenderGpu", RENDER_ERROR_SENTINEL, || {
         let input_snapshot = {
             let mut i = lock_input();
             let snap = *i;
@@ -475,11 +517,30 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeStepAndRenderGpu
                 gpu.clear_chunk_cache();
             }
         }
-        if let Some(gpu) = &mut state.gpu {
-            gpu.render_frame(&state.game);
+        let render_err = if let Some(gpu) = &mut state.gpu {
+            match gpu.render_frame(&state.game) {
+                Ok(()) => gpu.first_gpu_error(),
+                Err(e) => Some(e),
+            }
+        } else {
+            None
+        };
+        if let Some(err) = render_err {
+            poison_renderer_with_error(state, err);
+            return RENDER_ERROR_SENTINEL;
         }
         state.game.screen_mode as jint
-    })
+    });
+    if res == RENDER_ERROR_SENTINEL {
+        RENDER_POISONED.store(true, Ordering::Release);
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            if state.gpu.is_some() {
+                poison_renderer_with_error(state, "Render panic caught at JNI boundary".to_string());
+            }
+        }
+    }
+    res
 }
 
 #[no_mangle]
@@ -518,11 +579,20 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeSetQuality(
     _class: JClass<'_>,
     level: jint,
 ) {
+    if RENDER_POISONED.load(Ordering::Acquire) {
+        return;
+    }
     jni_guard("nativeSetQuality", (), || {
         let mut state_opt = lock_state();
         if let Some(state) = state_opt.as_mut() {
-            if let Some(gpu) = &mut state.gpu {
+            let gpu_err = if let Some(gpu) = &mut state.gpu {
                 gpu.set_quality(crate::gpu::QualityPreset::from_u8(level.clamp(0, 2) as u8));
+                gpu.first_gpu_error()
+            } else {
+                None
+            };
+            if let Some(err) = gpu_err {
+                poison_renderer_with_error(state, err);
             }
         }
     });
@@ -890,16 +960,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jni_guard_catches_panic_and_records_location_message() {
-        let _ = take_last_panic_string();
-        let res = jni_guard("testFn", -42, || -> i32 {
-            panic!("intentional test panic");
+    fn jni_guard_catches_and_preserves_first_panic_only() {
+        reset_panic_latch_for_tests_or_init();
+        let res1 = jni_guard("testFn1", -42, || -> i32 {
+            panic!("first root cause panic");
         });
-        assert_eq!(res, -42);
+        assert_eq!(res1, -42);
+
+        // Secondary panic must NOT overwrite the first panic
+        let res2 = jni_guard("testFn2", -99, || -> i32 {
+            panic!("Surface image is already acquired");
+        });
+        assert_eq!(res2, -99);
+
         let captured = take_last_panic_string();
-        assert!(captured.contains("intentional test panic"), "got: {captured}");
+        assert!(captured.contains("first root cause panic"), "got: {captured}");
         assert!(captured.contains("android.rs"), "expected file location, got: {captured}");
-        // Cleared after taking
+        assert!(
+            !captured.contains("already acquired"),
+            "secondary panic overwrote first panic: {captured}"
+        );
+
+        // Even after draining the dialog, another secondary panic must NOT re-latch
+        let _ = jni_guard("testFn3", 0, || -> i32 {
+            panic!("late secondary panic");
+        });
         assert!(take_last_panic_string().is_empty());
     }
 }

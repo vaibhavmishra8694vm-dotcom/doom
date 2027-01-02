@@ -17,6 +17,8 @@ pub mod pbr;
 pub mod shadows;
 
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -331,11 +333,92 @@ fn create_color_target(
     (tex, view)
 }
 
+fn log_gpu_error(msg: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::CString;
+        extern "C" {
+            fn __android_log_write(
+                prio: i32,
+                tag: *const std::ffi::c_char,
+                text: *const std::ffi::c_char,
+            ) -> i32;
+        }
+        if let Ok(cmsg) = CString::new(msg.replace('\0', " ")) {
+            unsafe {
+                __android_log_write(6, b"DOOM-WGPU\0".as_ptr().cast(), cmsg.as_ptr());
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        eprintln!("[DOOM-WGPU] {msg}");
+    }
+}
+
+#[derive(Default)]
+struct GpuDiagnostics {
+    active_context: String,
+    first_error: Option<String>,
+}
+
+impl GpuDiagnostics {
+    fn new(initial: &str) -> Self {
+        Self {
+            active_context: initial.to_string(),
+            first_error: None,
+        }
+    }
+
+    fn set_context(&mut self, ctx: impl Into<String>) {
+        self.active_context = ctx.into();
+    }
+
+    /// Always logs every error, but stores only the FIRST error so later secondary failures
+    /// never mask the root cause.
+    fn record_error(&mut self, detail: String) {
+        if self.first_error.is_none() {
+            let full = format!("[ctx={}] {}", self.active_context, detail);
+            log_gpu_error(&format!("FIRST GPU ERROR: {full}"));
+            self.first_error = Some(full);
+        } else {
+            log_gpu_error(&format!(
+                "SECONDARY GPU ERROR [ctx={}]: {}",
+                self.active_context, detail
+            ));
+        }
+    }
+}
+
+fn set_diag_ctx(diag: &Arc<Mutex<GpuDiagnostics>>, ctx: impl Into<String>) {
+    if let Ok(mut d) = diag.lock() {
+        d.set_context(ctx);
+    } else if let Err(p) = diag.lock() {
+        p.into_inner().set_context(ctx);
+    }
+}
+
+fn record_diag_err(diag: &Arc<Mutex<GpuDiagnostics>>, detail: String) {
+    let mut d = diag.lock().unwrap_or_else(|e| e.into_inner());
+    d.record_error(detail);
+}
+
+fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 pub struct GpuRenderer {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    diag: Arc<Mutex<GpuDiagnostics>>,
     surface: Option<wgpu::Surface<'static>>,
     config: Option<wgpu::SurfaceConfiguration>,
     depth_target: Option<DepthTarget>,
@@ -530,6 +613,12 @@ impl GpuRenderer {
             None,
         ))
         .map_err(|e| format!("request_device: {e}"))?;
+
+        let diag = Arc::new(Mutex::new(GpuDiagnostics::new("init:surface-configure")));
+        let diag_cb = Arc::clone(&diag);
+        device.on_uncaptured_error(Box::new(move |err| {
+            record_diag_err(&diag_cb, format!("wgpu uncaptured error: {err}"));
+        }));
 
         let caps = surface.get_capabilities(&adapter);
         let swapchain_format = caps
@@ -917,11 +1006,14 @@ impl GpuRenderer {
             initial_char,
         );
 
+        set_diag_ctx(&diag, "init:complete");
+
         Ok(Self {
             instance,
             adapter,
             device,
             queue,
+            diag,
             surface: Some(surface),
             config: Some(config),
             depth_target: Some(depth_target),
@@ -1086,9 +1178,51 @@ impl GpuRenderer {
             (swap_width.max(1), swap_height.max(1))
         };
         self.scene_size = scene_size;
-        self.depth_target = Some(create_depth_target(&self.device, scene_size.0, scene_size.1));
+
+        set_diag_ctx(
+            &self.diag,
+            format!(
+                "targets:depth({}x{},q={})",
+                scene_size.0,
+                scene_size.1,
+                self.quality.short_name()
+            ),
+        );
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let depth = create_depth_target(&self.device, scene_size.0, scene_size.1);
+        let depth_val_err = pollster::block_on(self.device.pop_error_scope());
+        let depth_oom_err = pollster::block_on(self.device.pop_error_scope());
+        if let Some(err) = depth_val_err.or(depth_oom_err) {
+            record_diag_err(
+                &self.diag,
+                format!("depth target allocation failed ({}x{}): {err}", scene_size.0, scene_size.1),
+            );
+            drop(depth);
+            self.depth_target = None;
+            return;
+        }
+        self.depth_target = Some(depth);
+
         if self.hdr_enabled {
-            self.hdr_targets = Some(Self::build_hdr_targets(
+            let div = self.quality.bloom_divisor();
+            let bw = (scene_size.0 / div).max(1);
+            let bh = (scene_size.1 / div).max(1);
+            set_diag_ctx(
+                &self.diag,
+                format!(
+                    "targets:hdr({}x{},bloom={}x{},fmt={:?},q={})",
+                    scene_size.0,
+                    scene_size.1,
+                    bw,
+                    bh,
+                    self.hdr_format,
+                    self.quality.short_name()
+                ),
+            );
+            self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let ht = Self::build_hdr_targets(
                 &self.device,
                 &self.queue,
                 &self.post_bgl,
@@ -1101,8 +1235,54 @@ impl GpuRenderer {
                 scene_size.0,
                 scene_size.1,
                 self.quality,
-            ));
+            );
+            let hdr_val_err = pollster::block_on(self.device.pop_error_scope());
+            let hdr_oom_err = pollster::block_on(self.device.pop_error_scope());
+            if let Some(err) = hdr_val_err.or(hdr_oom_err) {
+                record_diag_err(
+                    &self.diag,
+                    format!(
+                        "HDR target allocation failed ({}x{}, bloom={}x{}): {err}",
+                        scene_size.0, scene_size.1, bw, bh
+                    ),
+                );
+                drop(ht);
+                self.hdr_targets = None;
+                return;
+            }
+            self.hdr_targets = Some(ht);
         }
+        set_diag_ctx(&self.diag, format!("targets:ready(q={})", self.quality.short_name()));
+    }
+
+    pub fn debug_context(&self) -> String {
+        let active = self
+            .diag
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_context
+            .clone();
+        format!(
+            "ctx={active} backend={} q={} scene={}x{} hdr={} shadows={}(c={},res={}) char={} pbr={}",
+            self.backend_name(),
+            self.quality.short_name(),
+            self.scene_size.0,
+            self.scene_size.1,
+            self.hdr_status_name(),
+            self.shadows.status_name(),
+            self.shadows.spec.count,
+            self.shadows.spec.resolution,
+            self.character.status_name(),
+            self.pbr_status_name(),
+        )
+    }
+
+    pub fn first_gpu_error(&self) -> Option<String> {
+        self.diag
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .first_error
+            .clone()
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -1161,6 +1341,7 @@ impl GpuRenderer {
     }
 
     pub fn rebuild_pbr_textures(&mut self) {
+        set_diag_ctx(&self.diag, format!("pbr:rebuild(mip={})", self.quality.pbr_start_mip()));
         self.pbr
             .rebuild(&self.device, &self.queue, self.quality.pbr_start_mip());
     }
@@ -1178,6 +1359,7 @@ impl GpuRenderer {
     }
 
     pub fn load_character_bytes(&mut self, glb_bytes: &[u8], tex_png: Option<&[u8]>) -> Result<(), String> {
+        set_diag_ctx(&self.diag, "character:load_glb");
         match character::load_character_glb(glb_bytes, tex_png) {
             Ok(asset) => {
                 self.character.set_asset(&self.device, &self.queue, asset);
@@ -1202,12 +1384,29 @@ impl GpuRenderer {
 
     pub fn set_quality(&mut self, preset: QualityPreset) {
         if self.quality != preset {
-            let old_mip = self.quality.pbr_start_mip();
+            let old = self.quality;
+            let old_mip = old.pbr_start_mip();
+            set_diag_ctx(
+                &self.diag,
+                format!("set_quality:{}->{}", old.short_name(), preset.short_name()),
+            );
             self.quality = preset;
             if preset.pbr_start_mip() != old_mip {
+                set_diag_ctx(
+                    &self.diag,
+                    format!("set_quality:pbr(mip={})", preset.pbr_start_mip()),
+                );
                 self.pbr
                     .rebuild(&self.device, &self.queue, preset.pbr_start_mip());
             }
+            let spec = preset.spec();
+            set_diag_ctx(
+                &self.diag,
+                format!(
+                    "set_quality:shadows({}x{}x{})",
+                    spec.shadow_cascades, spec.shadow_resolution, spec.shadow_resolution
+                ),
+            );
             self.shadows.set_quality(&self.device, preset);
             if let Some(c) = &self.config {
                 let (w, h) = (c.width, c.height);
@@ -1350,20 +1549,18 @@ impl GpuRenderer {
         }
     }
 
-    pub fn render_frame(&mut self, game: &Game) {
-        if self.surface.is_none() || self.config.is_none() || self.depth_target.is_none() {
-            return;
+    pub fn render_frame(&mut self, game: &Game) -> Result<(), String> {
+        let (width, height, output_is_srgb) = match self.config.as_ref() {
+            Some(c) => (c.width, c.height, if c.format.is_srgb() { 1.0 } else { 0.0 }),
+            None => return Ok(()),
+        };
+        if self.surface.is_none() || self.depth_target.is_none() || width == 0 || height == 0 {
+            return Ok(());
         }
+
+        set_diag_ctx(&self.diag, format!("render:sync_meshes(q={})", self.quality.short_name()));
         self.sync_chunks(game);
         self.sync_dynamic(game);
-
-        let (width, height, output_is_srgb) = {
-            let c = self.config.as_ref().unwrap();
-            (c.width, c.height, if c.format.is_srgb() { 1.0 } else { 0.0 })
-        };
-        if width == 0 || height == 0 {
-            return;
-        }
 
         let spec = self.quality.spec();
         let (scene_w, scene_h) = self.scene_size;
@@ -1435,200 +1632,335 @@ impl GpuRenderer {
             muzzle_light: [muzzle_x, muzzle_y, muzzle_z, muzzle_intensity],
             muzzle_color: muzzle_col,
         };
+        set_diag_ctx(&self.diag, "render:write_globals");
         self.queue
             .write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
-        let surface = self.surface.as_ref().unwrap();
+        set_diag_ctx(&self.diag, "render:acquire_surface_texture");
+        let surface = match self.surface.as_ref() {
+            Some(s) => s,
+            None => return Ok(()),
+        };
         let frame = match surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 if let Some(c) = &self.config {
                     surface.configure(&self.device, c);
                 }
-                return;
+                return Ok(());
             }
-            Err(wgpu::SurfaceError::Timeout) => return,
+            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
             Err(wgpu::SurfaceError::OutOfMemory) => {
-                eprintln!("[doom-wgpu] Surface out of memory");
-                return;
+                let msg = "Surface get_current_texture OutOfMemory".to_string();
+                record_diag_err(&self.diag, msg.clone());
+                return Err(format!("{msg} | {}", self.debug_context()));
             }
             Err(e) => {
-                eprintln!("[doom-wgpu] Surface error: {e}");
-                return;
+                let msg = format!("Surface get_current_texture error: {e}");
+                record_diag_err(&self.diag, msg.clone());
+                return Ok(());
             }
         };
 
-        let swap_view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("doom-hdr-encoder"),
-            });
+        // Wrap frame encoding & submission in wgpu error scopes AND catch_unwind so any error
+        // reports the exact failing pass/resource and never leaks an acquired SurfaceTexture.
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
 
-        let render_shadows = self.shadows.prepare(
-            &self.queue,
-            eye,
-            fwd,
-            68.0_f32.to_radians(),
-            aspect,
-            0.12,
-            sun_dir,
-            self.material_view == MaterialView::Final,
-        );
+        let diag = Arc::clone(&self.diag);
+        let encode_res = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+            set_diag_ctx(&diag, "render:create_swap_view");
+            let swap_view = frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("doom-hdr-encoder"),
+                });
 
-        self.character.set_pose(
-            game.player.x,
-            game.player.jump_z * 0.42,
-            game.player.y,
-            game.camera_state.char_yaw,
-        );
-        let render_char = self.character.prepare(&self.queue, game.time);
+            set_diag_ctx(
+                &diag,
+                format!(
+                    "render:shadows_prepare(c={},res={})",
+                    self.shadows.spec.count, self.shadows.spec.resolution
+                ),
+            );
+            let render_shadows = self.shadows.prepare(
+                &self.queue,
+                eye,
+                fwd,
+                68.0_f32.to_radians(),
+                aspect,
+                0.12,
+                sun_dir,
+                self.material_view == MaterialView::Final,
+            );
 
-        let ibl_bg = &self.ibl.biome_groups[biome_index(biome)];
-        let depth_view = &self.depth_target.as_ref().unwrap().view;
-        let cull_dist = spec.draw_distance + 8.0;
-        let mut draw_calls: u32 = 0;
+            set_diag_ctx(&diag, "render:character_prepare");
+            self.character.set_pose(
+                game.player.x,
+                game.player.jump_z * 0.42,
+                game.player.y,
+                game.camera_state.char_yaw,
+            );
+            let render_char = self.character.prepare(&self.queue, game.time);
 
-        // 0. Cascaded directional sun/moon shadow depth passes (buildings, doors, props, barrels, trees, enemies, player char)
-        if render_shadows {
-            if let Some(shadow_pipe) = self.shadows.pipeline() {
-                for ci in 0..self.shadows.spec.count {
-                    let (layer_view, vp_bg) = self.shadows.cascade_pass_info(ci);
-                    let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("doom-shadow-cascade-pass"),
-                        color_attachments: &[],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: layer_view,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(1.0),
-                                store: wgpu::StoreOp::Store,
+            let ibl_bg = &self.ibl.biome_groups[biome_index(biome)];
+            let depth_view = match self.depth_target.as_ref() {
+                Some(dt) => &dt.view,
+                None => return Err("depth_target missing during render_frame".to_string()),
+            };
+            let cull_dist = spec.draw_distance + 8.0;
+            let mut draw_calls: u32 = 0;
+
+            // 0. Cascaded directional sun/moon shadow depth passes (buildings, doors, props, barrels, trees, enemies, player char)
+            if render_shadows {
+                if let Some(shadow_pipe) = self.shadows.pipeline() {
+                    let sres = self.shadows.spec.resolution;
+                    for ci in 0..self.shadows.spec.count {
+                        set_diag_ctx(&diag, format!("render:shadow-cascade-{ci}({sres}x{sres}):begin"));
+                        let (layer_view, vp_bg) = self.shadows.cascade_pass_info(ci);
+                        let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("doom-shadow-cascade-pass"),
+                            color_attachments: &[],
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                view: layer_view,
+                                depth_ops: Some(wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(1.0),
+                                    store: wgpu::StoreOp::Store,
+                                }),
+                                stencil_ops: None,
                             }),
-                            stencil_ops: None,
-                        }),
-                        occlusion_query_set: None,
-                        timestamp_writes: None,
-                    });
-                    spass.set_pipeline(shadow_pipe);
-                    spass.set_bind_group(0, vp_bg, &[]);
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                        });
+                        spass.set_pipeline(shadow_pipe);
+                        spass.set_bind_group(0, vp_bg, &[]);
 
-                    for (&(cx, cy), chunk) in &self.chunks {
-                        if !chunk_within_draw_distance(cx, cy, cam_x, cam_z, cull_dist) {
-                            continue;
-                        }
-                        spass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
-                        spass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                        spass.draw_indexed(0..chunk.index_count, 0, 0..1);
-                        draw_calls += 1;
-                    }
-                    if !self.dyn_indices.is_empty() {
-                        if let (Some(vb), Some(ib)) = (&self.dyn_vertex_buf, &self.dyn_index_buf) {
-                            spass.set_vertex_buffer(0, vb.slice(..));
-                            spass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                            spass.draw_indexed(0..self.dyn_indices.len() as u32, 0, 0..1);
+                        set_diag_ctx(&diag, format!("render:shadow-cascade-{ci}({sres}x{sres}):chunks"));
+                        for (&(cx, cy), chunk) in &self.chunks {
+                            if !chunk_within_draw_distance(cx, cy, cam_x, cam_z, cull_dist) {
+                                continue;
+                            }
+                            spass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
+                            spass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                            spass.draw_indexed(0..chunk.index_count, 0, 0..1);
                             draw_calls += 1;
                         }
-                    }
-                    if render_char {
-                        draw_calls += self.character.draw_shadow(&mut spass, vp_bg);
+                        if !self.dyn_indices.is_empty() {
+                            if let (Some(vb), Some(ib)) = (&self.dyn_vertex_buf, &self.dyn_index_buf) {
+                                set_diag_ctx(&diag, format!("render:shadow-cascade-{ci}({sres}x{sres}):dyn"));
+                                spass.set_vertex_buffer(0, vb.slice(..));
+                                spass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                                spass.draw_indexed(0..self.dyn_indices.len() as u32, 0, 0..1);
+                                draw_calls += 1;
+                            }
+                        }
+                        if render_char {
+                            set_diag_ctx(&diag, format!("render:shadow-cascade-{ci}({sres}x{sres}):char"));
+                            draw_calls += self.character.draw_shadow(&mut spass, vp_bg);
+                        }
                     }
                 }
             }
-        }
 
-        // 1. Render Skybox + 3D World into scaled HDR target (or directly to swapchain fallback)
-        let scene_target = if let Some(ht) = &self.hdr_targets {
-            &ht.hdr_view
-        } else {
-            &swap_view
-        };
+            // 1. Render Skybox + 3D World into scaled HDR target (or directly to swapchain fallback)
+            let scene_target = if let Some(ht) = &self.hdr_targets {
+                &ht.hdr_view
+            } else {
+                &swap_view
+            };
 
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("doom-hdr-scene-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: scene_target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: fog_lin[0] as f64,
-                            g: fog_lin[1] as f64,
-                            b: fog_lin[2] as f64,
-                            a: 1.0,
+            {
+                set_diag_ctx(
+                    &diag,
+                    format!("render:hdr-scene({scene_w}x{scene_h},hdr={}):begin", self.hdr_targets.is_some()),
+                );
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("doom-hdr-scene-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: scene_target,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: fog_lin[0] as f64,
+                                g: fog_lin[1] as f64,
+                                b: fog_lin[2] as f64,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
                         }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        stencil_ops: None,
                     }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                });
 
-            // Skybox pass (fullscreen triangle at z = 1.0, depth write OFF)
-            rpass.set_pipeline(&self.sky_pipeline);
-            rpass.set_bind_group(0, &self.globals_bg, &[]);
-            rpass.set_bind_group(1, ibl_bg, &[]);
-            rpass.set_bind_group(2, &self.pbr.bind_group, &[]);
-            rpass.set_bind_group(3, &self.shadows.scene_bg, &[]);
-            rpass.draw(0..3, 0..1);
-            draw_calls += 1;
-
-            // Real 3D scene pass
-            rpass.set_pipeline(&self.scene_pipeline);
-            rpass.set_bind_group(0, &self.globals_bg, &[]);
-            rpass.set_bind_group(1, ibl_bg, &[]);
-            rpass.set_bind_group(2, &self.pbr.bind_group, &[]);
-            rpass.set_bind_group(3, &self.shadows.scene_bg, &[]);
-
-            for (&(cx, cy), chunk) in &self.chunks {
-                if !chunk_within_draw_distance(cx, cy, cam_x, cam_z, cull_dist) {
-                    continue;
-                }
-                rpass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
-                rpass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..chunk.index_count, 0, 0..1);
+                // Skybox pass (fullscreen triangle at z = 1.0, depth write OFF)
+                set_diag_ctx(&diag, format!("render:hdr-scene({scene_w}x{scene_h}):sky"));
+                rpass.set_pipeline(&self.sky_pipeline);
+                rpass.set_bind_group(0, &self.globals_bg, &[]);
+                rpass.set_bind_group(1, ibl_bg, &[]);
+                rpass.set_bind_group(2, &self.pbr.bind_group, &[]);
+                rpass.set_bind_group(3, &self.shadows.scene_bg, &[]);
+                rpass.draw(0..3, 0..1);
                 draw_calls += 1;
-            }
 
-            if !self.dyn_indices.is_empty() {
-                if let (Some(vb), Some(ib)) = (&self.dyn_vertex_buf, &self.dyn_index_buf) {
-                    rpass.set_vertex_buffer(0, vb.slice(..));
-                    rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    rpass.draw_indexed(0..self.dyn_indices.len() as u32, 0, 0..1);
+                // Real 3D scene pass
+                set_diag_ctx(&diag, format!("render:hdr-scene({scene_w}x{scene_h}):chunks"));
+                rpass.set_pipeline(&self.scene_pipeline);
+                rpass.set_bind_group(0, &self.globals_bg, &[]);
+                rpass.set_bind_group(1, ibl_bg, &[]);
+                rpass.set_bind_group(2, &self.pbr.bind_group, &[]);
+                rpass.set_bind_group(3, &self.shadows.scene_bg, &[]);
+
+                for (&(cx, cy), chunk) in &self.chunks {
+                    if !chunk_within_draw_distance(cx, cy, cam_x, cam_z, cull_dist) {
+                        continue;
+                    }
+                    rpass.set_vertex_buffer(0, chunk.vertex_buf.slice(..));
+                    rpass.set_index_buffer(chunk.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..chunk.index_count, 0, 0..1);
                     draw_calls += 1;
                 }
+
+                if !self.dyn_indices.is_empty() {
+                    if let (Some(vb), Some(ib)) = (&self.dyn_vertex_buf, &self.dyn_index_buf) {
+                        set_diag_ctx(&diag, format!("render:hdr-scene({scene_w}x{scene_h}):dyn"));
+                        rpass.set_vertex_buffer(0, vb.slice(..));
+                        rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.draw_indexed(0..self.dyn_indices.len() as u32, 0, 0..1);
+                        draw_calls += 1;
+                    }
+                }
+
+                if render_char {
+                    set_diag_ctx(&diag, format!("render:hdr-scene({scene_w}x{scene_h}):character"));
+                    draw_calls += self.character.draw_scene(
+                        &mut rpass,
+                        &self.globals_bg,
+                        ibl_bg,
+                        &self.shadows.scene_bg,
+                    );
+                }
+
+                self.last_draw_calls = draw_calls;
             }
 
-            if render_char {
-                draw_calls += self.character.draw_scene(
-                    &mut rpass,
-                    &self.globals_bg,
-                    ibl_bg,
-                    &self.shadows.scene_bg,
-                );
-            }
+            // 2. Bloom (Medium/High) + Exposure + ACES Tone Mapping -> native-res Swapchain
+            //    (bilinearly upscales the scaled HDR scene; Android HUD overlays at native resolution)
+            if let Some(ht) = &self.hdr_targets {
+                let exposure = biome_exposure(biome);
+                let use_bloom = spec.bloom_enabled;
+                let bloom_strength = spec.bloom_strength;
+                let scene_texel = [1.0 / ht.scene_w.max(scene_w).max(1) as f32, 1.0 / ht.scene_h.max(scene_h).max(1) as f32];
 
-            self.last_draw_calls = draw_calls;
-        }
+                if use_bloom {
+                    let bright_u = PostParamsUniform {
+                        texel_size: scene_texel,
+                        exposure,
+                        bloom_strength,
+                        threshold: 1.05,
+                        knee: 0.45,
+                        output_is_srgb,
+                        _pad: 0.0,
+                    };
+                    self.queue
+                        .write_buffer(&self.bright_buf, 0, bytemuck::bytes_of(&bright_u));
 
-        // 2. Bloom (Medium/High) + Exposure + ACES Tone Mapping -> native-res Swapchain
-        //    (bilinearly upscales the scaled HDR scene; Android HUD overlays at native resolution)
-        if let Some(ht) = &self.hdr_targets {
-            let exposure = biome_exposure(biome);
-            let use_bloom = spec.bloom_enabled;
-            let bloom_strength = spec.bloom_strength;
-            let scene_texel = [1.0 / ht.scene_w.max(scene_w).max(1) as f32, 1.0 / ht.scene_h.max(scene_h).max(1) as f32];
+                    let blur_u = PostParamsUniform {
+                        texel_size: [1.0 / ht.bloom_w as f32, 1.0 / ht.bloom_h as f32],
+                        exposure,
+                        bloom_strength,
+                        threshold: 1.05,
+                        knee: 0.45,
+                        output_is_srgb,
+                        _pad: 0.0,
+                    };
+                    self.queue
+                        .write_buffer(&self.blur_h_buf, 0, bytemuck::bytes_of(&blur_u));
+                    self.queue
+                        .write_buffer(&self.blur_v_buf, 0, bytemuck::bytes_of(&blur_u));
 
-            if use_bloom {
-                let bright_u = PostParamsUniform {
+                    // Bright extract -> bloom_a
+                    {
+                        set_diag_ctx(&diag, format!("render:bloom-bright({}x{})", ht.bloom_w, ht.bloom_h));
+                        let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("doom-bloom-bright-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &ht.bloom_a_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                        });
+                        p.set_pipeline(&self.bright_pipeline);
+                        p.set_bind_group(0, &ht.bright_bg, &[]);
+                        p.draw(0..3, 0..1);
+                        self.last_draw_calls += 1;
+                    }
+
+                    // Blur H: bloom_a -> bloom_b
+                    {
+                        set_diag_ctx(&diag, format!("render:bloom-blur-h({}x{})", ht.bloom_w, ht.bloom_h));
+                        let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("doom-bloom-blur-h-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &ht.bloom_b_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                        });
+                        p.set_pipeline(&self.blur_h_pipeline);
+                        p.set_bind_group(0, &ht.blur_h_bg, &[]);
+                        p.draw(0..3, 0..1);
+                        self.last_draw_calls += 1;
+                    }
+
+                    // Blur V: bloom_b -> bloom_a
+                    {
+                        set_diag_ctx(&diag, format!("render:bloom-blur-v({}x{})", ht.bloom_w, ht.bloom_h));
+                        let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("doom-bloom-blur-v-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &ht.bloom_a_view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            occlusion_query_set: None,
+                            timestamp_writes: None,
+                        });
+                        p.set_pipeline(&self.blur_v_pipeline);
+                        p.set_bind_group(0, &ht.blur_v_bg, &[]);
+                        p.draw(0..3, 0..1);
+                        self.last_draw_calls += 1;
+                    }
+                }
+
+                let tm_u = PostParamsUniform {
                     texel_size: scene_texel,
                     exposure,
                     bloom_strength,
@@ -1638,132 +1970,74 @@ impl GpuRenderer {
                     _pad: 0.0,
                 };
                 self.queue
-                    .write_buffer(&self.bright_buf, 0, bytemuck::bytes_of(&bright_u));
+                    .write_buffer(&self.tonemap_buf, 0, bytemuck::bytes_of(&tm_u));
 
-                let blur_u = PostParamsUniform {
-                    texel_size: [1.0 / ht.bloom_w as f32, 1.0 / ht.bloom_h as f32],
-                    exposure,
-                    bloom_strength,
-                    threshold: 1.05,
-                    knee: 0.45,
-                    output_is_srgb,
-                    _pad: 0.0,
-                };
-                self.queue
-                    .write_buffer(&self.blur_h_buf, 0, bytemuck::bytes_of(&blur_u));
-                self.queue
-                    .write_buffer(&self.blur_v_buf, 0, bytemuck::bytes_of(&blur_u));
-
-                // Bright extract -> bloom_a
-                {
-                    let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("doom-bloom-bright-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &ht.bloom_a_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        occlusion_query_set: None,
-                        timestamp_writes: None,
-                    });
-                    p.set_pipeline(&self.bright_pipeline);
-                    p.set_bind_group(0, &ht.bright_bg, &[]);
-                    p.draw(0..3, 0..1);
-                    self.last_draw_calls += 1;
-                }
-
-                // Blur H: bloom_a -> bloom_b
-                {
-                    let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("doom-bloom-blur-h-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &ht.bloom_b_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        occlusion_query_set: None,
-                        timestamp_writes: None,
-                    });
-                    p.set_pipeline(&self.blur_h_pipeline);
-                    p.set_bind_group(0, &ht.blur_h_bg, &[]);
-                    p.draw(0..3, 0..1);
-                    self.last_draw_calls += 1;
-                }
-
-                // Blur V: bloom_b -> bloom_a
-                {
-                    let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("doom-bloom-blur-v-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &ht.bloom_a_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        occlusion_query_set: None,
-                        timestamp_writes: None,
-                    });
-                    p.set_pipeline(&self.blur_v_pipeline);
-                    p.set_bind_group(0, &ht.blur_v_bg, &[]);
-                    p.draw(0..3, 0..1);
-                    self.last_draw_calls += 1;
-                }
+                // Composite bloom + ACES filmic tone map -> native-resolution swapchain (HUD drawn AFTER this!)
+                set_diag_ctx(&diag, format!("render:aces-tonemap({width}x{height},bloom={use_bloom})"));
+                let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("doom-aces-tonemap-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &swap_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                });
+                p.set_pipeline(&self.tonemap_pipeline);
+                p.set_bind_group(
+                    0,
+                    if use_bloom {
+                        &ht.tonemap_bloom_bg
+                    } else {
+                        &ht.tonemap_nobloom_bg
+                    },
+                    &[],
+                );
+                p.draw(0..3, 0..1);
+                self.last_draw_calls += 1;
             }
 
-            let tm_u = PostParamsUniform {
-                texel_size: scene_texel,
-                exposure,
-                bloom_strength,
-                threshold: 1.05,
-                knee: 0.45,
-                output_is_srgb,
-                _pad: 0.0,
-            };
-            self.queue
-                .write_buffer(&self.tonemap_buf, 0, bytemuck::bytes_of(&tm_u));
+            set_diag_ctx(&diag, "render:encoder-finish");
+            let cmd_buf = encoder.finish();
+            set_diag_ctx(&diag, "render:queue-submit");
+            self.queue.submit(std::iter::once(cmd_buf));
+            Ok(())
+        }));
 
-            // Composite bloom + ACES filmic tone map -> native-resolution swapchain (HUD drawn AFTER this!)
-            let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("doom-aces-tonemap-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &swap_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
-            p.set_pipeline(&self.tonemap_pipeline);
-            p.set_bind_group(
-                0,
-                if use_bloom {
-                    &ht.tonemap_bloom_bg
-                } else {
-                    &ht.tonemap_nobloom_bg
-                },
-                &[],
-            );
-            p.draw(0..3, 0..1);
-            self.last_draw_calls += 1;
+        let val_err = pollster::block_on(self.device.pop_error_scope());
+        let oom_err = pollster::block_on(self.device.pop_error_scope());
+
+        if let Some(err) = val_err.or(oom_err) {
+            let msg = format!("wgpu frame error: {err}");
+            record_diag_err(&self.diag, msg.clone());
+            // Drop frame explicitly rather than presenting potentially invalid commands
+            drop(frame);
+            return Err(format!("{msg} | {}", self.debug_context()));
         }
 
-        self.queue.submit(std::iter::once(encoder.finish()));
-        frame.present();
+        match encode_res {
+            Ok(Ok(())) => {
+                set_diag_ctx(&self.diag, "render:frame-present");
+                frame.present();
+                Ok(())
+            }
+            Ok(Err(msg)) => {
+                record_diag_err(&self.diag, msg.clone());
+                drop(frame);
+                Err(format!("{msg} | {}", self.debug_context()))
+            }
+            Err(payload) => {
+                let panic_msg = format_panic_payload(payload);
+                record_diag_err(&self.diag, format!("panic inside render_frame: {panic_msg}"));
+                drop(frame);
+                Err(format!("panic inside render_frame: {panic_msg} | {}", self.debug_context()))
+            }
+        }
     }
 }
 
@@ -1873,5 +2147,17 @@ mod tests {
         assert!(chunk_within_draw_distance(2, 0, 8.0, 8.0, 38.0));
         assert!(!chunk_within_draw_distance(5, 0, 8.0, 8.0, 38.0));
         assert!(chunk_within_draw_distance(5, 0, 8.0, 8.0, 76.0));
+    }
+
+    #[test]
+    fn diagnostics_keeps_first_error_and_ignores_secondary() {
+        let mut d = GpuDiagnostics::new("render:shadow-cascade-2(2048x2048):char");
+        d.record_error("OOM allocating shadow map".to_string());
+        d.set_context("render:acquire_surface_texture");
+        d.record_error("Surface image is already acquired".to_string());
+        let first = d.first_error.expect("first error must be recorded");
+        assert!(first.contains("shadow-cascade-2"), "lost context: {first}");
+        assert!(first.contains("OOM allocating shadow map"), "wrong message: {first}");
+        assert!(!first.contains("already acquired"), "secondary error overwrote first: {first}");
     }
 }

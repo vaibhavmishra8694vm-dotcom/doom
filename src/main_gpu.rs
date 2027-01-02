@@ -175,7 +175,12 @@ impl ApplicationHandler for App {
                 let input = self.build_input();
                 self.game.update(dt, &input);
                 if let Some(gpu) = &mut self.gpu {
-                    gpu.render_frame(&self.game);
+                    if let Err(err) = gpu.render_frame(&self.game) {
+                        eprintln!("[doom-3d] Fatal render error (stopping loop): {err}");
+                        self.gpu = None;
+                        event_loop.exit();
+                        return;
+                    }
                     if cfg!(debug_assertions) {
                         if let Some(w) = &self.window {
                             let fps = (1.0 / dt.max(0.0001)).round() as u32;

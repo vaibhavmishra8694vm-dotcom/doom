@@ -204,7 +204,7 @@ fn resolve_circle_circle(
 /// Highest walkable floor/step surface beneath the capsule footprint that is reachable
 /// from `current_z` (never snaps up onto tall roofs/walls).
 pub fn support_height_under(world: &World, props: &[Prop], x: f32, y: f32, current_z: f32) -> f32 {
-    let mut best = 0.0f32;
+    let mut best = world.roads.curb_height_at(x, y);
     let reach = current_z + MAX_STEP_HEIGHT;
 
     let min_tx = (x - CAPSULE_RADIUS).floor() as i32;
@@ -316,6 +316,16 @@ fn resolve_horizontal(
                 if resolve_circle_circle(x, y, CAPSULE_RADIUS, c.x, c.y, c.radius) {
                     step_hit = true;
                 }
+            }
+        }
+
+        // Traffic signal pole collision
+        for pole in world.roads.signal_poles() {
+            if cur_z >= crate::roads::SIGNAL_POLE_HEIGHT - 1e-4 {
+                continue;
+            }
+            if resolve_circle_circle(x, y, CAPSULE_RADIUS, pole.x, pole.y, crate::roads::SIGNAL_POLE_RADIUS) {
+                step_hit = true;
             }
         }
 
@@ -543,5 +553,42 @@ mod tests {
             step_player_capsule(&world, &props, &mut sp, 0.0, 4.85, 0.02, 8.5 * JUMP_WORLD_SCALE);
         }
         assert!(sp.y > 9.0, "portal archway center blocked player: y={}", sp.y);
+    }
+
+    #[test]
+    fn curb_step_up_and_signal_pole_collision() {
+        let mut world = World::new(42);
+        clear_box(&mut world, 0, 0, 20, 20);
+        // Step from road (y=8.5, half-width 1.5) north onto raised footpath (y in [6.1, 7.0], curb height 0.08)
+        let mut sc = CapsuleState { x: 16.0, y: 8.5, z: 0.0, vz: 0.0, grounded: true, hit_wall: false };
+        for _ in 0..20 {
+            step_player_capsule(&world, &[], &mut sc, 0.0, -4.85, 0.02, 8.5 * JUMP_WORLD_SCALE);
+        }
+        assert!(sc.y < 7.0 && sc.y > 6.1, "should stand on footpath: y={}", sc.y);
+        assert!(
+            (sc.z - crate::roads::CURB_HEIGHT).abs() < 1e-3,
+            "capsule should stand on curb height {}, got {}",
+            crate::roads::CURB_HEIGHT,
+            sc.z
+        );
+
+        // Walk directly into a traffic signal pole -> must stop outside pole radius
+        let pole = world.roads.signal_poles()[0];
+        let mut sp = CapsuleState {
+            x: pole.x - 0.8,
+            y: pole.y,
+            z: crate::roads::CURB_HEIGHT,
+            vz: 0.0,
+            grounded: true,
+            hit_wall: false,
+        };
+        for _ in 0..20 {
+            step_player_capsule(&world, &[], &mut sp, 4.85, 0.0, 0.02, 8.5 * JUMP_WORLD_SCALE);
+        }
+        let d = (sp.x - pole.x).hypot(sp.y - pole.y);
+        assert!(
+            d >= CAPSULE_RADIUS + crate::roads::SIGNAL_POLE_RADIUS - 1e-3,
+            "clipped into signal pole: dist={d}"
+        );
     }
 }

@@ -102,6 +102,90 @@ pub struct PoiMarker {
     pub active: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuildingStyle {
+    Market,
+    Residential,
+    Industrial,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoofKind {
+    Parapet,
+    Pitched,
+    Sawtooth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BuildingSpec {
+    pub style: BuildingStyle,
+    pub floors: u8,
+    pub has_door: bool,
+    pub has_balcony: bool,
+    pub has_awning: bool,
+    pub roof: RoofKind,
+    pub wall_tex: WallTex,
+    pub height: f32,
+}
+
+/// Deterministic architectural district style keyed to the road-framed city block grid.
+/// Neighboring blocks vary cleanly across `Market`, `Residential`, and `Industrial`.
+#[inline]
+pub fn district_style(seed: u64, wx: i32, wy: i32) -> BuildingStyle {
+    let bx = (wx as f32 - 8.5).div_euclid(16.0) as i32;
+    let by = (wy as f32 - 8.5).div_euclid(16.0) as i32;
+    // Rotate deterministically by block coordinates + seed so adjacent blocks always contrast.
+    let seed_rot = (crate::math::hash2d(0, 0, seed.wrapping_add(911)) % 3) as i32;
+    match (bx + by * 2 + seed_rot).rem_euclid(3) {
+        0 => BuildingStyle::Market,
+        1 => BuildingStyle::Residential,
+        _ => BuildingStyle::Industrial,
+    }
+}
+
+/// Deterministic modular building specification derived purely from world seed and tile.
+pub fn building_spec(seed: u64, wx: i32, wy: i32, tex: WallTex, height: f32) -> BuildingSpec {
+    let style = district_style(seed, wx, wy);
+    let h = crate::math::hash2d(wx, wy, seed.wrapping_add(409));
+    let floors = if height >= 2.1 {
+        3
+    } else if height >= 1.45 {
+        2
+    } else {
+        1
+    };
+    let has_door = height >= 1.20 && match style {
+        BuildingStyle::Market => h % 3 == 0,
+        BuildingStyle::Residential => h % 5 == 0,
+        BuildingStyle::Industrial => h % 4 == 0,
+    };
+    let has_balcony = floors >= 2 && match style {
+        BuildingStyle::Market => h % 3 == 1,
+        BuildingStyle::Residential => h % 2 == 0,
+        BuildingStyle::Industrial => false,
+    };
+    let has_awning = match style {
+        BuildingStyle::Market => height >= 1.15 && (has_door || h % 2 == 0),
+        BuildingStyle::Residential => has_door,
+        BuildingStyle::Industrial => false,
+    };
+    let roof = match style {
+        BuildingStyle::Market => RoofKind::Parapet,
+        BuildingStyle::Residential => if h % 3 != 0 && height >= 1.35 { RoofKind::Pitched } else { RoofKind::Parapet },
+        BuildingStyle::Industrial => if h % 2 == 0 && height >= 1.40 { RoofKind::Sawtooth } else { RoofKind::Parapet },
+    };
+    BuildingSpec {
+        style,
+        floors,
+        has_door,
+        has_balcony,
+        has_awning,
+        roof,
+        wall_tex: tex,
+        height,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ChunkSpawn {
     pub kind: SpawnKind,
@@ -350,6 +434,7 @@ impl World {
             spawns.push(ChunkSpawn { kind: SpawnKind::PineTree, x: 4.5, y: 3.5 });
             spawns.push(ChunkSpawn { kind: SpawnKind::PineTree, x: 4.5, y: 13.5 });
 
+            self.clear_road_and_footpath_overlap(cx, cy, &mut tiles, &mut spawns);
             return Chunk {
                 cx,
                 cy,
@@ -385,6 +470,7 @@ impl World {
                 kind: PoiKind::Portal,
                 active: true,
             });
+            self.clear_road_and_footpath_overlap(cx, cy, &mut tiles, &mut spawns);
             return Chunk {
                 cx,
                 cy,
@@ -400,13 +486,12 @@ impl World {
         let dist_chunks = (cx as f32).hypot(cy as f32);
         let threat = (dist_chunks / 2.2).clamp(0.6, 5.0);
 
-        let wall_tex = match biome {
-            Biome::Ashlands => WallTex::CrackedConcrete,
-            Biome::CrimsonRuins => WallTex::CrimsonBrick,
-            Biome::IronWastes => WallTex::SteelBunker,
-            Biome::BlightedForest => WallTex::MossyRuin,
-            Biome::ObsidianCitadel => WallTex::ObsidianStone,
+        let wall_tex = match district_style(self.seed, center_wx, center_wy) {
+            BuildingStyle::Market => WallTex::CrackedConcrete,
+            BuildingStyle::Residential => WallTex::CrimsonBrick,
+            BuildingStyle::Industrial => WallTex::SteelBunker,
         };
+        let _biome_tex_fallback = biome;
 
         // Pick a POI for some chunks (rich open-world landmarks)
         let poi_roll = rng.f32();
@@ -641,15 +726,37 @@ impl World {
             }
         }
 
-        // Guarantee zero buildings, doors, lava, or blocking props overlap any road.
+        self.clear_road_and_footpath_overlap(cx, cy, &mut tiles, &mut spawns);
+
+        Chunk {
+            cx,
+            cy,
+            tiles,
+            spawns,
+            poi,
+        }
+    }
+
+    fn clear_road_and_footpath_overlap(
+        &self,
+        cx: i32,
+        cy: i32,
+        tiles: &mut [Tile],
+        spawns: &mut Vec<ChunkSpawn>,
+    ) {
+        // Guarantee zero buildings, doors, lava, or blocking props overlap any road or footpath.
         for ly in 0..CHUNK_SIZE {
             for lx in 0..CHUNK_SIZE {
                 let wx = cx * CHUNK_SIZE + lx;
                 let wy = cy * CHUNK_SIZE + ly;
+                let idx = (ly * CHUNK_SIZE + lx) as usize;
                 if self.roads.is_road_tile(wx, wy) {
-                    let t = &mut tiles[(ly * CHUNK_SIZE + lx) as usize];
-                    t.kind = TileKind::Empty;
-                    t.floor = FloorTex::DirtRoad;
+                    tiles[idx].kind = TileKind::Empty;
+                    tiles[idx].floor = FloorTex::DirtRoad;
+                } else if self.roads.tile_overlaps_road_or_footpath(wx, wy)
+                    && !matches!(tiles[idx].kind, TileKind::Empty)
+                {
+                    tiles[idx].kind = TileKind::Empty;
                 }
             }
         }
@@ -664,14 +771,6 @@ impl World {
             );
             !blocking || !self.roads.contains_point(s.x, s.y, 0.35)
         });
-
-        Chunk {
-            cx,
-            cy,
-            tiles,
-            spawns,
-            poi,
-        }
     }
 
     fn build_fortress(
@@ -701,5 +800,59 @@ impl World {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn district_styles_are_deterministic_and_include_all_three() {
+        let mut styles = HashSet::new();
+        for by in -1..=2 {
+            for bx in 0..=3 {
+                let wx = 12 + bx * 16;
+                let wy = -2 + by * 16;
+                let s1 = district_style(42, wx, wy);
+                let s2 = district_style(42, wx, wy);
+                assert_eq!(s1, s2, "district style must be deterministic");
+                let spec1 = building_spec(42, wx, wy, WallTex::CrackedConcrete, 1.85);
+                let spec2 = building_spec(42, wx, wy, WallTex::CrackedConcrete, 1.85);
+                assert_eq!(spec1, spec2, "building spec must be deterministic");
+                styles.insert(s1);
+            }
+        }
+        assert!(styles.contains(&BuildingStyle::Market));
+        assert!(styles.contains(&BuildingStyle::Residential));
+        assert!(styles.contains(&BuildingStyle::Industrial));
+    }
+
+    #[test]
+    fn buildings_sit_behind_footpaths_and_clear_roads() {
+        let mut world = World::new(42);
+        world.ensure_chunks_around(24.5, 8.5, 2);
+        let mut building_tiles = 0usize;
+        for (&(cx, cy), chunk) in &world.chunks {
+            for ly in 0..CHUNK_SIZE {
+                for lx in 0..CHUNK_SIZE {
+                    let wx = cx * CHUNK_SIZE + lx;
+                    let wy = cy * CHUNK_SIZE + ly;
+                    let t = chunk.get(lx as usize, ly as usize);
+                    if !matches!(t.kind, TileKind::Empty) {
+                        assert!(
+                            !world.roads.tile_overlaps_road_or_footpath(wx, wy),
+                            "tile ({wx},{wy}) {:?} overlaps road or footpath",
+                            t.kind
+                        );
+                        if matches!(t.kind, TileKind::Wall { .. }) {
+                            building_tiles += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(building_tiles > 0, "district should contain building wall tiles");
     }
 }

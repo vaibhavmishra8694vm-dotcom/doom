@@ -9,12 +9,56 @@
 
 use std::f32::consts::TAU;
 
+use bytemuck::{Pod, Zeroable};
+
 use crate::math::hash2d;
 use crate::textures::WallTex;
-use crate::world::{TileKind, World};
+use crate::world::{building_spec, BuildingStyle, RoofKind, TileKind, World};
 
 use super::mesh::{compute_tangent, push_box, push_quad, Vertex};
-use super::pbr::MAT_CONCRETE;
+use super::pbr::{MAT_CONCRETE, MAT_METAL};
+
+/// Vertex `color.w` marker for architectural window panes that stay dark glass in daylight
+/// and glow warm amber at night (`0.15 <= color.w < 0.5`).
+pub const WINDOW_NIGHT_FLAG: f32 = 0.25;
+
+/// Per-instance transform + tint for reusable instanced modular building props (rooftop HVAC/vents).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct BuildingInstance {
+    /// `xyz` = world position, `w` = uniform scale.
+    pub pos_scale: [f32; 4],
+    /// Linear RGB tint + `w` lit flag (`1.0` = PBR lit).
+    pub color: [f32; 4],
+}
+
+impl BuildingInstance {
+    pub fn layout() -> wgpu::VertexBufferLayout<'static> {
+        const ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
+            6 => Float32x4,
+            7 => Float32x4,
+        ];
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<BuildingInstance>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &ATTRS,
+        }
+    }
+}
+
+/// Builds ONE shared reusable rooftop unit mesh (HVAC box + louver vent) drawn with GPU instancing.
+pub fn build_instanced_rooftop_unit_mesh() -> (Vec<Vertex>, Vec<u32>) {
+    let mut verts = Vec::with_capacity(48);
+    let mut indices = Vec::with_capacity(72);
+    // Main housing body
+    push_box(&mut verts, &mut indices, -0.22, 0.22, 0.0, 0.20, -0.19, 0.19, [1.0, 1.0, 1.0, 1.0]);
+    // Top fan shroud ring
+    push_prism(&mut verts, &mut indices, 0.0, 0.0, 0.20, 0.24, 0.12, 0.10, 6, [0.75, 0.78, 0.82, 1.0], true);
+    for v in &mut verts {
+        v.mat_id = MAT_METAL;
+    }
+    (verts, indices)
+}
 
 /// Axis-aligned wall face direction (normal pointing outward into open air).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,8 +273,10 @@ fn trim_color(tex: WallTex) -> [f32; 4] {
     }
 }
 
-/// Add modular facade detail (plinth, pilasters, windows, door/awning, roof cornice,
+/// Add modular facade detail (plinth, pilasters, windows, door/awning, balconies, roof cornice,
 /// and occasional street props) to an exposed wall face.
+///
+/// `lod == 0` emits full architectural detail; `lod >= 1` emits a low-poly distant facade.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_building_face(
     verts: &mut Vec<Vertex>,
@@ -242,26 +288,66 @@ pub fn emit_building_face(
     height: f32,
     base_y: f32,
     face: Face,
+    style: BuildingStyle,
+    lod: u8,
 ) {
     let fx = wx as f32;
     let fz = wy as f32;
-    let trim = trim_color(tex);
+    let trim = match style {
+        BuildingStyle::Market => [0.34, 0.22, 0.14, 1.0],
+        BuildingStyle::Residential => [0.28, 0.23, 0.20, 1.0],
+        BuildingStyle::Industrial => [0.16, 0.19, 0.22, 1.0],
+    };
+    let _ = trim_color(tex);
     let dark_metal = [0.09, 0.10, 0.12, 1.0];
-    let warm_win = [1.0, 0.62, 0.24, 0.0];     // emissive amber window (blooms in HDR!)
-    let soft_win = [0.85, 0.44, 0.18, 0.0];    // softer warm interior
-    let dark_glass = [0.06, 0.09, 0.14, 1.0];  // cool dark reflective pane
+    // Window panes use WINDOW_NIGHT_FLAG so they render dark reflective glass by day and glow amber at night.
+    let warm_win = [1.0, 0.62, 0.24, WINDOW_NIGHT_FLAG];
+    let soft_win = [0.85, 0.44, 0.18, WINDOW_NIGHT_FLAG];
+    let ind_win = [0.95, 0.72, 0.34, WINDOW_NIGHT_FLAG];
+    let dark_glass = [0.06, 0.09, 0.14, 1.0];
 
     // Low concrete jersey barrier / crate detailing
     if height < 0.95 {
+        if lod >= 1 {
+            return;
+        }
         if tex == WallTex::WoodCrate {
             face_box(verts, indices, fx, fz, face, 0.0, 1.0, base_y, base_y + 0.08, 0.0, 0.025, trim);
             face_box(verts, indices, fx, fz, face, 0.0, 1.0, height - 0.08, height, 0.0, 0.025, trim);
             face_box(verts, indices, fx, fz, face, 0.0, 0.08, base_y, height, 0.0, 0.025, trim);
             face_box(verts, indices, fx, fz, face, 0.92, 1.0, base_y, height, 0.0, 0.025, trim);
         } else {
-            // Beveled barrier top lip & base curb
             face_box(verts, indices, fx, fz, face, 0.0, 1.0, base_y, base_y + 0.14, 0.0, 0.04, trim);
             face_box(verts, indices, fx, fz, face, 0.0, 1.0, height - 0.07, height + 0.02, -0.01, 0.03, trim);
+        }
+        return;
+    }
+
+    // Rune pillar: fluted gothic column with glowing recessed sigil band
+    if tex == WallTex::RunePillar {
+        let rune_col = [1.0, 0.30, 0.12, 0.0];
+        let ry0 = (base_y + 0.28).min(height - 0.2);
+        let ry1 = (height - 0.22).max(ry0 + 0.12);
+        if lod == 0 {
+            face_box(verts, indices, fx, fz, face, 0.40, 0.60, ry0, ry1, 0.0, 0.018, dark_metal);
+        }
+        face_box(verts, indices, fx, fz, face, 0.44, 0.56, ry0 + 0.04, ry1 - 0.04, 0.015, 0.024, rune_col);
+        return;
+    }
+
+    let spec = building_spec(world.seed, wx, wy, tex, height);
+    let hval = hash2d(wx, wy, world.seed.wrapping_add(face.seed()));
+    let win_lit_mask = (hval >> 8) & 0xFF;
+
+    // Far LOD: simple low-poly facade — flat window rectangles only, zero mullions/trim/props.
+    if lod >= 1 {
+        if height >= 1.15 {
+            let col = if (win_lit_mask & 1) == 0 {
+                if style == BuildingStyle::Industrial { ind_win } else { warm_win }
+            } else {
+                dark_glass
+            };
+            face_box(verts, indices, fx, fz, face, 0.18, 0.82, (base_y + 0.34).min(height - 0.2), (height - 0.22).max(base_y + 0.4), 0.0, 0.015, col);
         }
         return;
     }
@@ -278,66 +364,108 @@ pub fn emit_building_face(
     // Projecting top roof cornice molding
     face_box(verts, indices, fx, fz, face, -0.02, 1.02, height - 0.08, height + 0.02, 0.0, 0.065, trim);
     if height >= 1.45 {
-        // Secondary mid-story belt course
         let belt_y = height * 0.56;
         face_box(verts, indices, fx, fz, face, 0.0, 1.0, belt_y - 0.03, belt_y + 0.03, 0.0, 0.035, trim);
     }
 
-    // Rune pillar: fluted gothic column with glowing recessed sigil band
-    if tex == WallTex::RunePillar {
-        let rune_col = [1.0, 0.30, 0.12, 0.0];
-        let ry0 = (base_y + 0.28).min(height - 0.2);
-        let ry1 = (height - 0.22).max(ry0 + 0.12);
-        face_box(verts, indices, fx, fz, face, 0.40, 0.60, ry0, ry1, 0.0, 0.018, dark_metal);
-        face_box(verts, indices, fx, fz, face, 0.44, 0.56, ry0 + 0.04, ry1 - 0.04, 0.015, 0.024, rune_col);
-        return;
-    }
+    let has_door = base_y <= 0.05 && spec.has_door;
 
-    let hval = hash2d(wx, wy, world.seed.wrapping_add(face.seed()));
-    let has_door = base_y <= 0.05 && height >= 1.20 && (hval % 7 == 0);
-    let win_lit_mask = (hval >> 8) & 0xFF;
-
-    // Ground-floor recessed storefront / door with rain awning
+    // Ground-floor modular treatment by district style
     if has_door {
-        let door_col = [0.24, 0.15, 0.10, 1.0];
-        let awning_col = [0.36, 0.10, 0.09, 1.0];
-        // Frame jambs & lintel
-        face_box(verts, indices, fx, fz, face, 0.24, 0.29, 0.0, 0.78, 0.0, 0.03, trim);
-        face_box(verts, indices, fx, fz, face, 0.71, 0.76, 0.0, 0.78, 0.0, 0.03, trim);
-        face_box(verts, indices, fx, fz, face, 0.24, 0.76, 0.73, 0.80, 0.0, 0.035, trim);
-        // Door panel & warm transom light above
-        face_box(verts, indices, fx, fz, face, 0.29, 0.71, 0.0, 0.62, 0.0, 0.012, door_col);
-        let transom = if (win_lit_mask & 1) == 0 { warm_win } else { dark_glass };
-        face_box(verts, indices, fx, fz, face, 0.30, 0.70, 0.63, 0.72, 0.0, 0.014, transom);
-        // Brass door handle
-        face_box(verts, indices, fx, fz, face, 0.62, 0.66, 0.31, 0.35, 0.012, 0.030, [0.85, 0.66, 0.28, 1.0]);
-        // Threshold step + projecting rain awning
-        face_box(verts, indices, fx, fz, face, 0.22, 0.78, 0.0, 0.05, 0.0, 0.08, trim);
-        face_box(verts, indices, fx, fz, face, 0.18, 0.82, 0.78, 0.84, 0.0, 0.08, awning_col);
+        match style {
+            BuildingStyle::Industrial => {
+                // Tall ribbed roll-up loading bay door with hazard header bar
+                let bay_col = [0.22, 0.24, 0.27, 1.0];
+                let hazard = [0.92, 0.68, 0.12, 1.0];
+                face_box(verts, indices, fx, fz, face, 0.16, 0.84, 0.0, 0.86, 0.0, 0.022, dark_metal);
+                face_box(verts, indices, fx, fz, face, 0.20, 0.80, 0.0, 0.78, 0.01, 0.028, bay_col);
+                for r in 0..4 {
+                    let ry = 0.14 + r as f32 * 0.17;
+                    face_box(verts, indices, fx, fz, face, 0.20, 0.80, ry, ry + 0.025, 0.026, 0.034, dark_metal);
+                }
+                face_box(verts, indices, fx, fz, face, 0.16, 0.84, 0.78, 0.86, 0.02, 0.042, hazard);
+            }
+            BuildingStyle::Market => {
+                // Wide shopfront door + glowing display transom + colorful market awning
+                let door_col = [0.30, 0.18, 0.11, 1.0];
+                let awning_col = match hval % 3 {
+                    0 => [0.68, 0.18, 0.14, 1.0],
+                    1 => [0.16, 0.44, 0.34, 1.0],
+                    _ => [0.78, 0.48, 0.12, 1.0],
+                };
+                face_box(verts, indices, fx, fz, face, 0.18, 0.23, 0.0, 0.78, 0.0, 0.03, trim);
+                face_box(verts, indices, fx, fz, face, 0.77, 0.82, 0.0, 0.78, 0.0, 0.03, trim);
+                face_box(verts, indices, fx, fz, face, 0.23, 0.77, 0.0, 0.56, 0.0, 0.014, door_col);
+                face_box(verts, indices, fx, fz, face, 0.24, 0.76, 0.58, 0.74, 0.0, 0.016, warm_win);
+                face_box(verts, indices, fx, fz, face, 0.10, 0.90, 0.75, 0.84, 0.0, 0.08, awning_col);
+                face_box(verts, indices, fx, fz, face, 0.14, 0.86, 0.0, 0.05, 0.0, 0.075, trim);
+            }
+            BuildingStyle::Residential => {
+                // Panel door with brass handle, stoop, transom, and rain canopy
+                let door_col = [0.24, 0.15, 0.10, 1.0];
+                let canopy_col = [0.22, 0.28, 0.34, 1.0];
+                face_box(verts, indices, fx, fz, face, 0.24, 0.29, 0.0, 0.78, 0.0, 0.03, trim);
+                face_box(verts, indices, fx, fz, face, 0.71, 0.76, 0.0, 0.78, 0.0, 0.03, trim);
+                face_box(verts, indices, fx, fz, face, 0.24, 0.76, 0.73, 0.80, 0.0, 0.035, trim);
+                face_box(verts, indices, fx, fz, face, 0.29, 0.71, 0.0, 0.62, 0.0, 0.012, door_col);
+                let transom = if (win_lit_mask & 1) == 0 { warm_win } else { dark_glass };
+                face_box(verts, indices, fx, fz, face, 0.30, 0.70, 0.63, 0.72, 0.0, 0.014, transom);
+                face_box(verts, indices, fx, fz, face, 0.62, 0.66, 0.31, 0.35, 0.012, 0.030, [0.85, 0.66, 0.28, 1.0]);
+                face_box(verts, indices, fx, fz, face, 0.22, 0.78, 0.0, 0.05, 0.0, 0.08, trim);
+                face_box(verts, indices, fx, fz, face, 0.18, 0.82, 0.78, 0.84, 0.0, 0.08, canopy_col);
+            }
+        }
     } else if base_y <= 0.05 && height >= 1.10 {
-        // Ground-floor pair of framed windows
         let wy0 = 0.34;
         let wy1 = 0.68_f32.min(height * 0.50);
         if wy1 - wy0 > 0.18 {
+            if style == BuildingStyle::Market && spec.has_awning {
+                let awning_col = match (hval >> 2) % 3 {
+                    0 => [0.64, 0.20, 0.14, 1.0],
+                    1 => [0.20, 0.42, 0.36, 1.0],
+                    _ => [0.74, 0.50, 0.14, 1.0],
+                };
+                face_box(verts, indices, fx, fz, face, 0.10, 0.90, wy1 + 0.04, wy1 + 0.10, 0.0, 0.08, awning_col);
+            }
             for (slot, (u0, u1)) in [(0.18, 0.42), (0.58, 0.82)].iter().enumerate() {
-                let lit = ((win_lit_mask >> (slot + 1)) & 3) == 0;
-                let glass = if lit { soft_win } else { dark_glass };
+                let lit = ((win_lit_mask >> (slot + 1)) & 3) != 0;
+                let glass = if !lit {
+                    dark_glass
+                } else if style == BuildingStyle::Industrial {
+                    ind_win
+                } else {
+                    soft_win
+                };
                 emit_window(verts, indices, fx, fz, face, *u0, *u1, wy0, wy1, trim, dark_metal, glass);
             }
         }
     }
 
-    // Upper-story windows on taller modular buildings
+    // Upper-story windows + optional projecting balconies on taller modular buildings
     if height >= 1.48 {
         let wy0 = (height * 0.64).max(base_y + 0.12);
         let wy1 = (height - 0.18).min(wy0 + 0.34);
         if wy1 - wy0 > 0.16 {
             for (slot, (u0, u1)) in [(0.18, 0.42), (0.58, 0.82)].iter().enumerate() {
                 let lit = ((win_lit_mask >> (slot + 3)) & 3) != 0;
-                let glass = if lit { warm_win } else { dark_glass };
+                let glass = if !lit {
+                    dark_glass
+                } else if style == BuildingStyle::Industrial {
+                    ind_win
+                } else {
+                    warm_win
+                };
                 emit_window(verts, indices, fx, fz, face, *u0, *u1, wy0, wy1, trim, dark_metal, glass);
             }
+            if spec.has_balcony && is_open_sidewalk(world, wx, wy, face) {
+                emit_balcony(verts, indices, fx, fz, face, wy0 - 0.03, trim, dark_metal);
+            }
         }
+    }
+
+    // Industrial vertical vent pipe accent on open faces
+    if style == BuildingStyle::Industrial && base_y <= 0.05 && (hval % 3 == 0) {
+        face_box(verts, indices, fx, fz, face, 0.85, 0.90, 0.12, height - 0.08, 0.0, 0.05, dark_metal);
     }
 
     // Non-colliding decorative street props tucked tightly against facade (zero CPU cost per frame)
@@ -348,6 +476,29 @@ pub fn emit_building_face(
     } else if base_y <= 0.05 && (hval % 13 == 5) && is_open_sidewalk(world, wx, wy, face) {
         emit_bollard(verts, indices, fx, fz, face, dark_metal);
     }
+}
+
+/// Projecting upper-story balcony slab + iron railing + corner posts.
+#[allow(clippy::too_many_arguments)]
+fn emit_balcony(
+    verts: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    fx: f32,
+    fz: f32,
+    face: Face,
+    y_floor: f32,
+    slab_col: [f32; 4],
+    rail_col: [f32; 4],
+) {
+    // Slab & brackets (stays within <= 0.08 architectural overhang budget)
+    face_box(verts, indices, fx, fz, face, 0.14, 0.86, y_floor - 0.03, y_floor, 0.0, 0.08, slab_col);
+    face_box(verts, indices, fx, fz, face, 0.18, 0.23, y_floor - 0.07, y_floor - 0.03, 0.0, 0.06, slab_col);
+    face_box(verts, indices, fx, fz, face, 0.77, 0.82, y_floor - 0.07, y_floor - 0.03, 0.0, 0.06, slab_col);
+    // Top rail & corner posts
+    face_box(verts, indices, fx, fz, face, 0.14, 0.86, y_floor + 0.12, y_floor + 0.145, 0.062, 0.08, rail_col);
+    face_box(verts, indices, fx, fz, face, 0.14, 0.165, y_floor, y_floor + 0.145, 0.062, 0.08, rail_col);
+    face_box(verts, indices, fx, fz, face, 0.835, 0.86, y_floor, y_floor + 0.145, 0.062, 0.08, rail_col);
+    face_box(verts, indices, fx, fz, face, 0.485, 0.515, y_floor, y_floor + 0.125, 0.062, 0.08, rail_col);
 }
 
 fn is_open_sidewalk(world: &World, wx: i32, wy: i32, face: Face) -> bool {
@@ -415,7 +566,9 @@ fn emit_bollard(verts: &mut Vec<Vertex>, indices: &mut Vec<u32>, fx: f32, fz: f3
     push_prism(verts, indices, bx, bz, 0.27, 0.31, 0.042, 0.042, 6, [1.0, 0.56, 0.18, 0.0], false);
 }
 
-/// Emit raised parapet roof rim and optional rooftop props (HVAC box / chimney / antenna).
+/// Emit style-specific roof geometry (Market parapet, Residential pitched/gabled, Industrial sawtooth)
+/// and optionally return a `BuildingInstance` for the shared instanced rooftop HVAC unit mesh.
+#[allow(clippy::too_many_arguments)]
 pub fn emit_roof_details(
     verts: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
@@ -425,21 +578,26 @@ pub fn emit_roof_details(
     tex: WallTex,
     height: f32,
     base_col: [f32; 4],
-) {
+    style: BuildingStyle,
+    lod: u8,
+) -> Option<BuildingInstance> {
     let fx = wx as f32;
     let fz = wy as f32;
     let trim = trim_color(tex);
     let roof_col = [base_col[0] * 0.72, base_col[1] * 0.72, base_col[2] * 0.76, 1.0];
 
-    if height < 0.95 {
+    // Low cover OR far LOD: single flat roof quad only.
+    if height < 0.95 || lod >= 1 {
         push_quad(
             verts, indices,
             [fx, height, fz + 1.0], [fx + 1.0, height, fz + 1.0],
             [fx + 1.0, height, fz], [fx, height, fz],
-            [0.0, 1.0, 0.0], [1.0, 1.0], base_col,
+            [0.0, 1.0, 0.0], [1.0, 1.0], if height < 0.95 { base_col } else { roof_col },
         );
-        return;
+        return None;
     }
+
+    let spec = building_spec(seed, wx, wy, tex, height);
 
     // Recessed flat roof slab
     push_quad(
@@ -449,34 +607,101 @@ pub fn emit_roof_details(
         [0.0, 1.0, 0.0], [1.0, 1.0], roof_col,
     );
 
-    // Raised parapet edge molding around top perimeter
-    let p_h = 0.08;
-    let p_w = 0.07;
-    push_box(verts, indices, fx, fx + 1.0, height, height + p_h, fz, fz + p_w, trim);
-    push_box(verts, indices, fx, fx + 1.0, height, height + p_h, fz + 1.0 - p_w, fz + 1.0, trim);
-    push_box(verts, indices, fx, fx + p_w, height, height + p_h, fz + p_w, fz + 1.0 - p_w, trim);
-    push_box(verts, indices, fx + 1.0 - p_w, fx + 1.0, height, height + p_h, fz + p_w, fz + 1.0 - p_w, trim);
+    // Style-specific roof silhouette
+    match spec.roof {
+        RoofKind::Pitched => {
+            let tile_col = [0.44, 0.18, 0.14, 1.0];
+            let peak_y = height + 0.34;
+            let z_mid = fz + 0.5;
+            // North & South sloped roof faces
+            push_quad(
+                verts, indices,
+                [fx + 1.0, height, fz], [fx, height, fz],
+                [fx, peak_y, z_mid], [fx + 1.0, peak_y, z_mid],
+                [0.0, 0.83, -0.56], [1.0, 0.6], tile_col,
+            );
+            push_quad(
+                verts, indices,
+                [fx, height, fz + 1.0], [fx + 1.0, height, fz + 1.0],
+                [fx + 1.0, peak_y, z_mid], [fx, peak_y, z_mid],
+                [0.0, 0.83, 0.56], [1.0, 0.6], tile_col,
+            );
+            // West & East gable end triangles
+            let push_tri = |verts: &mut Vec<Vertex>, indices: &mut Vec<u32>, a: [f32; 3], b: [f32; 3], c: [f32; 3], n: [f32; 3]| {
+                let t = compute_tangent(b, c, a, [0.0, 1.0], [1.0, 1.0], [0.5, 0.0], n);
+                let base = verts.len() as u32;
+                verts.push(Vertex { pos: a, normal: n, uv: [0.5, 0.0], color: trim, tangent: t, mat_id: MAT_CONCRETE });
+                verts.push(Vertex { pos: b, normal: n, uv: [0.0, 1.0], color: trim, tangent: t, mat_id: MAT_CONCRETE });
+                verts.push(Vertex { pos: c, normal: n, uv: [1.0, 1.0], color: trim, tangent: t, mat_id: MAT_CONCRETE });
+                indices.extend_from_slice(&[base, base + 1, base + 2]);
+            };
+            push_tri(verts, indices, [fx, peak_y, z_mid], [fx, height, fz], [fx, height, fz + 1.0], [-1.0, 0.0, 0.0]);
+            push_tri(verts, indices, [fx + 1.0, peak_y, z_mid], [fx + 1.0, height, fz + 1.0], [fx + 1.0, height, fz], [1.0, 0.0, 0.0]);
+            // Brick chimney
+            push_box(verts, indices, fx + 0.64, fx + 0.82, height, height + 0.44, fz + 0.18, fz + 0.36, trim);
+            return None;
+        }
+        RoofKind::Sawtooth => {
+            let ridge_y = height + 0.28;
+            let steel = [0.22, 0.25, 0.29, 1.0];
+            let skylight = [0.95, 0.72, 0.34, WINDOW_NIGHT_FLAG];
+            // Parapet rim
+            let p_h = 0.08;
+            let p_w = 0.07;
+            push_box(verts, indices, fx, fx + 1.0, height, height + p_h, fz, fz + p_w, trim);
+            push_box(verts, indices, fx, fx + 1.0, height, height + p_h, fz + 1.0 - p_w, fz + 1.0, trim);
+            push_box(verts, indices, fx, fx + p_w, height, height + p_h, fz + p_w, fz + 1.0 - p_w, trim);
+            push_box(verts, indices, fx + 1.0 - p_w, fx + 1.0, height, height + p_h, fz + p_w, fz + 1.0 - p_w, trim);
+            // Sloped monitor + glowing clerestory strip
+            push_quad(
+                verts, indices,
+                [fx + 0.12, height, fz + 0.82], [fx + 0.88, height, fz + 0.82],
+                [fx + 0.88, ridge_y, fz + 0.28], [fx + 0.12, ridge_y, fz + 0.28],
+                [0.0, 0.89, 0.46], [0.8, 0.6], steel,
+            );
+            push_quad(
+                verts, indices,
+                [fx + 0.88, height, fz + 0.28], [fx + 0.12, height, fz + 0.28],
+                [fx + 0.12, ridge_y, fz + 0.28], [fx + 0.88, ridge_y, fz + 0.28],
+                [0.0, 0.0, -1.0], [0.8, 0.3], skylight,
+            );
+        }
+        RoofKind::Parapet => {
+            let p_h = 0.08;
+            let p_w = 0.07;
+            push_box(verts, indices, fx, fx + 1.0, height, height + p_h, fz, fz + p_w, trim);
+            push_box(verts, indices, fx, fx + 1.0, height, height + p_h, fz + 1.0 - p_w, fz + 1.0, trim);
+            push_box(verts, indices, fx, fx + p_w, height, height + p_h, fz + p_w, fz + 1.0 - p_w, trim);
+            push_box(verts, indices, fx + 1.0 - p_w, fx + 1.0, height, height + p_h, fz + p_w, fz + 1.0 - p_w, trim);
+        }
+    }
 
-    // Optional rooftop silhouette prop on tall buildings
-    if height >= 1.50 && tex != WallTex::RunePillar {
+    // Optional rooftop silhouette prop on tall buildings — HVAC uses the shared instanced mesh!
+    if height >= 1.48 && tex != WallTex::RunePillar {
         let r = hash2d(wx, wy, seed.wrapping_add(313)) % 6;
         match r {
-            0 => {
-                // Rooftop HVAC unit
-                push_box(verts, indices, fx + 0.24, fx + 0.68, height, height + 0.20, fz + 0.28, fz + 0.66, [0.22, 0.24, 0.28, 1.0]);
+            0 | 3 => {
+                let tint = match style {
+                    BuildingStyle::Market => [0.58, 0.50, 0.42, 1.0],
+                    BuildingStyle::Residential => [0.52, 0.52, 0.56, 1.0],
+                    BuildingStyle::Industrial => [0.34, 0.38, 0.44, 1.0],
+                };
+                return Some(BuildingInstance {
+                    pos_scale: [fx + 0.46, height, fz + 0.52, if style == BuildingStyle::Industrial { 1.15 } else { 0.9 }],
+                    color: tint,
+                });
             }
             1 => {
-                // Brick/stone chimney stack
                 push_box(verts, indices, fx + 0.60, fx + 0.80, height, height + 0.36, fz + 0.22, fz + 0.42, trim);
             }
             2 => {
-                // Antenna mast with tiny glowing beacon
                 push_prism(verts, indices, fx + 0.5, fz + 0.5, height, height + 0.62, 0.02, 0.01, 5, [0.18, 0.20, 0.24, 1.0], true);
                 push_box(verts, indices, fx + 0.47, fx + 0.53, height + 0.62, height + 0.68, fz + 0.47, fz + 0.53, [1.0, 0.20, 0.16, 0.0]);
             }
             _ => {}
         }
     }
+    None
 }
 
 /// Emit a vintage street lamp replacing plain torch box placeholders.

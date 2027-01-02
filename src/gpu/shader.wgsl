@@ -129,6 +129,27 @@ fn vs_main(in: VsIn) -> VsOut {
     return out;
 }
 
+struct InstanceIn {
+    @location(6) pos_scale: vec4<f32>, // xyz = world pos, w = uniform scale
+    @location(7) color: vec4<f32>,     // rgb = tint, w = lit flag
+};
+
+@vertex
+fn vs_instanced(in: VsIn, inst: InstanceIn) -> VsOut {
+    var out: VsOut;
+    let wp = in.pos * inst.pos_scale.w + inst.pos_scale.xyz;
+    let clip = globals.view_proj * vec4<f32>(wp, 1.0);
+    out.clip_pos = clip;
+    out.world_pos = wp;
+    out.normal = in.normal;
+    out.uv = in.uv;
+    out.color = vec4<f32>(in.color.rgb * inst.color.rgb, inst.color.w);
+    out.tangent = in.tangent;
+    out.mat_id = in.mat_id;
+    out.view_depth = clip.w;
+    return out;
+}
+
 fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
     return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
@@ -229,10 +250,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ndotv = max(dot(n, v), 0.001);
 
     var rgb: vec3<f32>;
-    if (lit_flag < 0.5) {
-        // High-radiance HDR emissives (lava, street lamps, windows, portals, rune sigils)
-        // Unaffected by directional shadows.
+    if (lit_flag < 0.15) {
+        // Always-on high-radiance HDR emissives (lava, street lamps, traffic signals, portals, rune sigils)
         rgb = in.color.rgb * 3.2;
+    } else if (lit_flag < 0.5) {
+        // Architectural windows: dark reflective glass in daylight, warm glowing amber at night.
+        let night = smoothstep(0.15, 0.75, clamp(globals.fog_params.w, 0.0, 1.0));
+        let day_glass = vec3<f32>(0.05, 0.07, 0.11);
+        rgb = mix(day_glass, in.color.rgb * 3.0, night);
     } else {
         let is_metal = select(0.04, 0.85, in.mat_id == 3u);
         let f0 = mix(vec3<f32>(0.04), albedo, is_metal);

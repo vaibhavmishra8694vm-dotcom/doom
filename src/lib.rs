@@ -13,6 +13,7 @@ pub mod game;
 #[cfg(feature = "gpu-renderer")]
 pub mod gpu;
 pub mod math;
+pub mod physics;
 #[cfg(feature = "cpu-renderer")]
 pub mod renderer;
 pub mod textures;

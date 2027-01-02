@@ -8,6 +8,7 @@ use crate::entities::{Enemy, EnemyKind, Particle, Player, ProjKind, Projectile, 
 #[cfg(feature = "cpu-renderer")]
 use crate::math::rgb_to_abgr;
 use crate::math::{clamp, rgb, wrap_angle, Rng};
+use crate::physics::{step_player_capsule, CapsuleState, JUMP_WORLD_SCALE};
 #[cfg(feature = "cpu-renderer")]
 use crate::renderer::{RenderState, Renderer, FB_H, FB_W};
 use crate::textures::TextureAtlas;
@@ -374,25 +375,36 @@ impl Game {
 
         let old_x = p.x;
         let old_y = p.y;
-        let nx = p.x + mx * speed * dt;
-        let ny = p.y + my * speed * dt;
-        let pad = 0.28f32;
 
-        // Sliding X/Y wall collision
-        if !self.world.is_solid(nx + pad, p.y)
-            && !self.world.is_solid(nx - pad, p.y)
-            && !self.world.is_solid(nx, p.y + pad)
-            && !self.world.is_solid(nx, p.y - pad)
-        {
-            p.x = nx;
+        // Visual hop / jump (unchanged impulse & gravity)
+        if input.jump && p.jump_z <= 0.001 {
+            p.jump_vz = 2.6;
         }
-        if !self.world.is_solid(p.x + pad, ny)
-            && !self.world.is_solid(p.x - pad, ny)
-            && !self.world.is_solid(p.x, ny + pad)
-            && !self.world.is_solid(p.x, ny - pad)
-        {
-            p.y = ny;
-        }
+        let mut cap = CapsuleState {
+            x: p.x,
+            y: p.y,
+            z: p.jump_z * JUMP_WORLD_SCALE,
+            vz: p.jump_vz * JUMP_WORLD_SCALE,
+            grounded: p.jump_z <= 0.001,
+            hit_wall: false,
+        };
+        step_player_capsule(
+            &self.world,
+            &self.props,
+            &mut cap,
+            mx * speed,
+            my * speed,
+            dt,
+            8.5 * JUMP_WORLD_SCALE,
+        );
+        p.x = cap.x;
+        p.y = cap.y;
+        p.jump_z = (cap.z / JUMP_WORLD_SCALE).max(0.0);
+        p.jump_vz = if cap.grounded && cap.vz <= 0.0 {
+            0.0
+        } else {
+            cap.vz / JUMP_WORLD_SCALE
+        };
 
         let moved = (p.x - old_x).hypot(p.y - old_y);
         p.distance_traveled += moved;
@@ -406,19 +418,6 @@ impl Game {
             }
         } else {
             p.bob_amount = (p.bob_amount - dt * 5.0).max(0.0);
-        }
-
-        // Visual hop / jump
-        if input.jump && p.jump_z <= 0.001 {
-            p.jump_vz = 2.6;
-        }
-        if p.jump_z > 0.0 || p.jump_vz != 0.0 {
-            p.jump_z += p.jump_vz * dt;
-            p.jump_vz -= 8.5 * dt;
-            if p.jump_z <= 0.0 {
-                p.jump_z = 0.0;
-                p.jump_vz = 0.0;
-            }
         }
 
         // Lava damage

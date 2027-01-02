@@ -899,6 +899,37 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeSetCameraConfig(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeSetCameraMode(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    mode: jint,
+) {
+    jni_guard("nativeSetCameraMode", (), || {
+        let mut state_opt = lock_state();
+        if let Some(state) = state_opt.as_mut() {
+            let m = crate::camera::CameraMode::from_u8(mode.clamp(0, 1) as u8);
+            state.game.camera_state.set_mode(m);
+            state.game.sync_camera(0.016);
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeParseCameraMode<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    raw: JString<'a>,
+) -> jint {
+    jni_guard("nativeParseCameraMode", crate::camera::CameraMode::ThirdPerson as jint, || {
+        let text: String = env
+            .get_string(&raw)
+            .map(|s| s.into())
+            .unwrap_or_default();
+        crate::camera::CameraMode::parse_saved(&text) as jint
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_example_doom_NativeBridge_nativeTakeLastPanic<'a>(
     env: JNIEnv<'a>,
     _class: JClass<'a>,

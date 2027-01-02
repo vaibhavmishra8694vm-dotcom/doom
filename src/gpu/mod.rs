@@ -1863,7 +1863,7 @@ impl GpuRenderer {
                     }
                 }
 
-                if render_char {
+                if render_char && !game.camera_state.should_hide_body() {
                     set_diag_ctx(&diag, format!("render:hdr-scene({scene_w}x{scene_h}):character"));
                     draw_calls += self.character.draw_scene(
                         &mut rpass,

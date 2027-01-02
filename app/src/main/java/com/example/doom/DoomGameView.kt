@@ -18,6 +18,7 @@ class DoomGameView(
     private val initialCamDist: Float = SettingsStore.DEFAULT_CAM_DISTANCE,
     private val initialCamHeight: Float = SettingsStore.DEFAULT_CAM_HEIGHT,
     private val initialCamSens: Float = SettingsStore.DEFAULT_CAM_SENSITIVITY,
+    initialCamMode: Int = 0,
     private val onModeChanged: (Int) -> Unit,
     private val onHudUpdate: (String) -> Unit,
     private val onPerfUpdate: (fps: Int, avgMs: Float, worstMs: Float, javaMb: Int, nativeMb: Int, drawCalls: Int) -> Unit,
@@ -44,6 +45,8 @@ class DoomGameView(
     private var camHeight = initialCamHeight
     @Volatile
     private var camSens = initialCamSens
+    @Volatile
+    private var camMode = if (initialCamMode == 1) 1 else 0
     private var renderThread: Thread? = null
     private var hudTick = 0
 
@@ -69,6 +72,10 @@ class DoomGameView(
         camDist = distance
         camHeight = height
         camSens = sensitivity
+    }
+
+    fun setCameraMode(mode: Int) {
+        camMode = if (mode == 1) 1 else 0
     }
 
     fun startLoop() {
@@ -212,6 +219,7 @@ class DoomGameView(
         if (surfaceReady) {
             NativeBridge.nativeSetQuality(currentQuality)
             NativeBridge.nativeSetCameraConfig(camDist, camHeight, camSens)
+            NativeBridge.nativeSetCameraMode(camMode)
             PbrTextureLoader.loadAll(context)
             CharacterLoader.load(context)
         }
@@ -235,6 +243,7 @@ class DoomGameView(
                 if (surfaceReady) {
                     NativeBridge.nativeSetQuality(currentQuality)
                     NativeBridge.nativeSetCameraConfig(camDist, camHeight, camSens)
+                    NativeBridge.nativeSetCameraMode(camMode)
                     PbrTextureLoader.loadAll(context)
                     CharacterLoader.load(context)
                 }

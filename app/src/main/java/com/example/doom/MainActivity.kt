@@ -33,12 +33,15 @@ class MainActivity : AppCompatActivity() {
         val savedCamDist = SettingsStore.loadCameraDistance(this)
         val savedCamHeight = SettingsStore.loadCameraHeight(this)
         val savedCamSens = SettingsStore.loadCameraSensitivity(this)
+        val savedCamMode = SettingsStore.loadCameraMode(this)
         NativeBridge.nativeSetCameraConfig(savedCamDist, savedCamHeight, savedCamSens)
+        NativeBridge.nativeSetCameraMode(savedCamMode)
 
         audio = DoomAudio(this)
         controlsView = TouchControlsView(this, audio).apply {
             setInitialSettings(savedQuality, savedFpsCap30)
             setInitialCameraSettings(savedCamDist, savedCamHeight, savedCamSens)
+            setInitialCameraMode(savedCamMode)
         }
         gameView = DoomGameView(
             this,
@@ -48,6 +51,7 @@ class MainActivity : AppCompatActivity() {
             initialCamDist = savedCamDist,
             initialCamHeight = savedCamHeight,
             initialCamSens = savedCamSens,
+            initialCamMode = savedCamMode,
             onModeChanged = { mode -> controlsView.setGameMode(mode) },
             onHudUpdate = { stats -> controlsView.setHudText(stats) },
             onPerfUpdate = { fps, avgMs, worstMs, javaMb, nativeMb, drawCalls ->
@@ -81,6 +85,10 @@ class MainActivity : AppCompatActivity() {
         controlsView.onCameraConfigChanged = { dist, height, sens ->
             SettingsStore.saveCameraConfig(this, dist, height, sens)
             gameView.setCameraConfig(dist, height, sens)
+        }
+        controlsView.onCameraModeToggled = { mode ->
+            SettingsStore.saveCameraMode(this, mode)
+            gameView.setCameraMode(mode)
         }
 
         val root = FrameLayout(this).apply {

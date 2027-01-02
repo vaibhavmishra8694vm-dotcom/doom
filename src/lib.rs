@@ -6,6 +6,7 @@
 #[cfg(feature = "android")]
 pub mod android;
 pub mod audio;
+pub mod camera;
 pub mod entities;
 pub mod font;
 pub mod game;

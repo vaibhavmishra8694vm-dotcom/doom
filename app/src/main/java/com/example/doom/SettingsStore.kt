@@ -69,4 +69,52 @@ object SettingsStore {
             Log.w("DOOM-SETTINGS", "Failed to save FPS cap setting", t)
         }
     }
+
+    const val DEFAULT_CAM_DISTANCE = 2.45f
+    const val DEFAULT_CAM_HEIGHT = 0.92f
+    const val DEFAULT_CAM_SENSITIVITY = 1.00f
+    private const val KEY_CAM_DIST = "cam_distance"
+    private const val KEY_CAM_HEIGHT = "cam_height"
+    private const val KEY_CAM_SENS = "cam_sensitivity"
+
+    private fun loadClampedFloat(context: Context, key: String, min: Float, max: Float, def: Float): Float {
+        return try {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.all[key]
+            val parsed = when (raw) {
+                is Number -> raw.toFloat()
+                is String -> raw.trim().toFloatOrNull()
+                else -> null
+            }
+            if (parsed != null && parsed.isFinite()) parsed.coerceIn(min, max) else def
+        } catch (t: Throwable) {
+            Log.w("DOOM-SETTINGS", "Corrupt $key setting; resetting to $def", t)
+            def
+        }
+    }
+
+    fun loadCameraDistance(context: Context): Float =
+        loadClampedFloat(context, KEY_CAM_DIST, 1.2f, 4.5f, DEFAULT_CAM_DISTANCE)
+
+    fun loadCameraHeight(context: Context): Float =
+        loadClampedFloat(context, KEY_CAM_HEIGHT, 0.55f, 1.80f, DEFAULT_CAM_HEIGHT)
+
+    fun loadCameraSensitivity(context: Context): Float =
+        loadClampedFloat(context, KEY_CAM_SENS, 0.25f, 2.50f, DEFAULT_CAM_SENSITIVITY)
+
+    fun saveCameraConfig(context: Context, distance: Float, height: Float, sensitivity: Float) {
+        val d = if (distance.isFinite()) distance.coerceIn(1.2f, 4.5f) else DEFAULT_CAM_DISTANCE
+        val h = if (height.isFinite()) height.coerceIn(0.55f, 1.80f) else DEFAULT_CAM_HEIGHT
+        val s = if (sensitivity.isFinite()) sensitivity.coerceIn(0.25f, 2.50f) else DEFAULT_CAM_SENSITIVITY
+        try {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putFloat(KEY_CAM_DIST, d)
+                .putFloat(KEY_CAM_HEIGHT, h)
+                .putFloat(KEY_CAM_SENS, s)
+                .apply()
+        } catch (t: Throwable) {
+            Log.w("DOOM-SETTINGS", "Failed to save camera settings", t)
+        }
+    }
 }

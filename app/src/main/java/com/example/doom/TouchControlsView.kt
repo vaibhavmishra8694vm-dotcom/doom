@@ -23,7 +23,7 @@ class TouchControlsView(
 ) : View(context) {
 
     private enum class BtnId {
-        FIRE, JUMP, DASH, SPRINT, W1, W2, W3, W4, MAP, PAUSE, START_RESTART, RESUME, SFX, QUALITY, PERF, MAT_VIEW, SHADOW, FPS_CAP, PLACE_CHAR, TEST_CRASH
+        FIRE, JUMP, DASH, SPRINT, W1, W2, W3, W4, MAP, PAUSE, START_RESTART, RESUME, SFX, QUALITY, PERF, MAT_VIEW, SHADOW, FPS_CAP, CAM, TEST_CRASH
     }
 
     private data class TouchBtn(
@@ -52,7 +52,7 @@ class TouchControlsView(
         TouchBtn(BtnId.MAT_VIEW, "M:FIN"),
         TouchBtn(BtnId.SHADOW, "S:ON"),
         TouchBtn(BtnId.FPS_CAP, "60F"),
-        TouchBtn(BtnId.PLACE_CHAR, "CHR"),
+        TouchBtn(BtnId.CAM, "CAM"),
         TouchBtn(BtnId.START_RESTART, "START"),
         TouchBtn(BtnId.RESUME, "PLAY")
     ).apply {
@@ -64,6 +64,7 @@ class TouchControlsView(
     var onPerfToggled: ((Boolean) -> Unit)? = null
     var onQualityChanged: ((Int) -> Unit)? = null
     var onFpsCapToggled: ((Boolean) -> Unit)? = null
+    var onCameraConfigChanged: ((distance: Float, height: Float, sensitivity: Float) -> Unit)? = null
 
     private var mode: Int = NativeBridge.MODE_TITLE
     private var selectedWeapon: Int = 1
@@ -73,6 +74,15 @@ class TouchControlsView(
     private var materialView: Int = 0 // 0=FIN, 1=CLR, 2=NRM, 3=RGH, 4=AO
     private var shadowMode: Int = 0 // 0=ON, 1=CSC, 2=OFF
     private var perfEnabled: Boolean = false
+    private var camPanelOpen: Boolean = false
+    private var camDistance: Float = SettingsStore.DEFAULT_CAM_DISTANCE
+    private var camHeight: Float = SettingsStore.DEFAULT_CAM_HEIGHT
+    private var camSensitivity: Float = SettingsStore.DEFAULT_CAM_SENSITIVITY
+    private var camSliderPointerId: Int = MotionEvent.INVALID_POINTER_ID
+    private var activeCamSlider: Int = -1 // 0=DIST, 1=HGHT, 2=SENS
+    private val camPanelRect = RectF()
+    private val camSliderRects = arrayOf(RectF(), RectF(), RectF())
+    private val camResetRect = RectF()
     private var perfLine1: String = "-- FPS  AVG --  MAX --"
     private var perfLine2: String = "MEM -- MB  DRAWS --"
     private var hudText: String = "DOOM 3D (HDR)"
@@ -81,6 +91,13 @@ class TouchControlsView(
         qualityLevel = quality.coerceIn(0, 2)
         fpsCap30 = cap30
         btn(BtnId.FPS_CAP).activeHighlight = cap30
+        invalidate()
+    }
+
+    fun setInitialCameraSettings(distance: Float, height: Float, sensitivity: Float) {
+        camDistance = distance.coerceIn(1.2f, 4.5f)
+        camHeight = height.coerceIn(0.55f, 1.80f)
+        camSensitivity = sensitivity.coerceIn(0.25f, 2.50f)
         invalidate()
     }
 
@@ -156,6 +173,8 @@ class TouchControlsView(
     fun clearHeldControls() {
         joyPointerId = MotionEvent.INVALID_POINTER_ID
         aimPointerId = MotionEvent.INVALID_POINTER_ID
+        camSliderPointerId = MotionEvent.INVALID_POINTER_ID
+        activeCamSlider = -1
         joyDx = 0f
         joyDy = 0f
         joyKnobX = joyCenterX
@@ -229,7 +248,32 @@ class TouchControlsView(
         btn(BtnId.MAT_VIEW).rect.set(m + (utilW + gap) * 3, topY + 42f * density, m + utilW * 4 + gap * 3, topY + 42f * density + utilH)
         btn(BtnId.SHADOW).rect.set(m + (utilW + gap) * 4, topY + 42f * density, m + utilW * 5 + gap * 4, topY + 42f * density + utilH)
         btn(BtnId.FPS_CAP).rect.set(m + (utilW + gap) * 5, topY + 42f * density, m + utilW * 6 + gap * 5, topY + 42f * density + utilH)
-        btn(BtnId.PLACE_CHAR).rect.set(m + utilW + gap, topY + 80f * density, m + utilW * 2 + gap, topY + 80f * density + utilH)
+        btn(BtnId.CAM).rect.set(m + utilW + gap, topY + 80f * density, m + utilW * 2 + gap, topY + 80f * density + utilH)
+
+        // Compact translucent Camera Settings panel (shown when CAM is toggled on)
+        val panelW = 246f * density
+        val panelH = 128f * density
+        val panelLeft = m + utilW * 2 + gap * 2
+        val panelTop = topY + 80f * density
+        camPanelRect.set(
+            panelLeft.coerceAtMost(wf - m - panelW),
+            panelTop,
+            (panelLeft + panelW).coerceAtMost(wf - m),
+            panelTop + panelH
+        )
+        val trackLeft = camPanelRect.left + 58f * density
+        val trackRight = camPanelRect.right - 52f * density
+        for (s in 0..2) {
+            val cy = camPanelRect.top + (26f + s * 32f) * density
+            camSliderRects[s].set(trackLeft, cy - 12f * density, trackRight, cy + 12f * density)
+        }
+        camResetRect.set(
+            camPanelRect.right - 46f * density,
+            camPanelRect.bottom - 26f * density,
+            camPanelRect.right - 8f * density,
+            camPanelRect.bottom - 6f * density
+        )
+
         if (BuildConfig.DEBUG) {
             btn(BtnId.TEST_CRASH).rect.set(m + (utilW + gap) * 6, topY + 42f * density, m + utilW * 7 + gap * 6, topY + 42f * density + utilH)
         }
@@ -262,10 +306,10 @@ class TouchControlsView(
     }
 
     private fun isVisible(id: BtnId): Boolean = when (mode) {
-        NativeBridge.MODE_TITLE -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.PLACE_CHAR || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
-        NativeBridge.MODE_GAME_OVER -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.PLACE_CHAR || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
-        NativeBridge.MODE_PAUSED -> id == BtnId.RESUME || id == BtnId.START_RESTART || id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.PLACE_CHAR || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
-        NativeBridge.MODE_WORLD_MAP -> id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.PLACE_CHAR || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH) || id == BtnId.START_RESTART
+        NativeBridge.MODE_TITLE -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.CAM || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
+        NativeBridge.MODE_GAME_OVER -> id == BtnId.START_RESTART || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.CAM || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
+        NativeBridge.MODE_PAUSED -> id == BtnId.RESUME || id == BtnId.START_RESTART || id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.CAM || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH)
+        NativeBridge.MODE_WORLD_MAP -> id == BtnId.MAP || id == BtnId.PAUSE || id == BtnId.SFX || id == BtnId.QUALITY || id == BtnId.PERF || id == BtnId.MAT_VIEW || id == BtnId.SHADOW || id == BtnId.FPS_CAP || id == BtnId.CAM || (BuildConfig.DEBUG && id == BtnId.TEST_CRASH) || id == BtnId.START_RESTART
         else -> id != BtnId.RESUME
     }
 
@@ -330,6 +374,25 @@ class TouchControlsView(
                     pointerButtons[pid] = hit.id
                     hit.pressed = true
                     onButtonDown(hit.id)
+                } else if (camPanelOpen && camPanelRect.contains(x, y)) {
+                    if (camResetRect.contains(x, y)) {
+                        camDistance = SettingsStore.DEFAULT_CAM_DISTANCE
+                        camHeight = SettingsStore.DEFAULT_CAM_HEIGHT
+                        camSensitivity = SettingsStore.DEFAULT_CAM_SENSITIVITY
+                        pushCameraConfig()
+                    } else {
+                        for (s in 0..2) {
+                            val r = camSliderRects[s]
+                            if (x >= r.left - 8f * density && x <= r.right + 8f * density &&
+                                y >= r.top && y <= r.bottom
+                            ) {
+                                camSliderPointerId = pid
+                                activeCamSlider = s
+                                updateCamSlider(s, x)
+                                break
+                            }
+                        }
+                    }
                 } else if (mode == NativeBridge.MODE_PLAYING &&
                     joyPointerId == MotionEvent.INVALID_POINTER_ID &&
                     x < width * 0.42f && y > height * 0.30f
@@ -337,7 +400,8 @@ class TouchControlsView(
                     joyPointerId = pid
                     updateJoystick(x, y)
                 } else if (mode == NativeBridge.MODE_PLAYING &&
-                    aimPointerId == MotionEvent.INVALID_POINTER_ID
+                    aimPointerId == MotionEvent.INVALID_POINTER_ID &&
+                    x >= width * 0.42f
                 ) {
                     aimPointerId = pid
                     aimLastX = x
@@ -352,7 +416,9 @@ class TouchControlsView(
                     val pid = event.getPointerId(p)
                     val x = event.getX(p)
                     val y = event.getY(p)
-                    if (pid == joyPointerId) {
+                    if (pid == camSliderPointerId && activeCamSlider in 0..2) {
+                        updateCamSlider(activeCamSlider, x)
+                    } else if (pid == joyPointerId) {
                         updateJoystick(x, y)
                     } else if (pid == aimPointerId) {
                         val dx = (x - aimLastX) * lookScale
@@ -375,6 +441,10 @@ class TouchControlsView(
                     if (bid != null) {
                         btn(bid).pressed = false
                     }
+                    if (pid == camSliderPointerId) {
+                        camSliderPointerId = MotionEvent.INVALID_POINTER_ID
+                        activeCamSlider = -1
+                    }
                     if (pid == joyPointerId) {
                         joyPointerId = MotionEvent.INVALID_POINTER_ID
                         joyDx = 0f
@@ -391,6 +461,22 @@ class TouchControlsView(
             }
         }
         return true
+    }
+
+    private fun updateCamSlider(index: Int, x: Float) {
+        val r = camSliderRects[index]
+        val t = ((x - r.left) / r.width().coerceAtLeast(1f)).coerceIn(0f, 1f)
+        when (index) {
+            0 -> camDistance = 1.2f + t * (4.5f - 1.2f)
+            1 -> camHeight = 0.55f + t * (1.80f - 0.55f)
+            2 -> camSensitivity = 0.25f + t * (2.50f - 0.25f)
+        }
+        pushCameraConfig()
+    }
+
+    private fun pushCameraConfig() {
+        NativeBridge.nativeSetCameraConfig(camDistance, camHeight, camSensitivity)
+        onCameraConfigChanged?.invoke(camDistance, camHeight, camSensitivity)
     }
 
     private fun updateJoystick(x: Float, y: Float) {
@@ -447,10 +533,9 @@ class TouchControlsView(
                 btn(BtnId.FPS_CAP).activeHighlight = fpsCap30
                 onFpsCapToggled?.invoke(fpsCap30)
             }
-            BtnId.PLACE_CHAR -> {
-                NativeBridge.nativePlaceCharacter()
-                btn(BtnId.PLACE_CHAR).activeHighlight = true
-                hudText = NativeBridge.nativeGetHudStats()
+            BtnId.CAM -> {
+                camPanelOpen = !camPanelOpen
+                btn(BtnId.CAM).activeHighlight = camPanelOpen
             }
             BtnId.PERF -> {
                 perfEnabled = !perfEnabled
@@ -628,6 +713,64 @@ class TouchControlsView(
             }
             val ty = b.rect.centerY() - (textPaint.descent() + textPaint.ascent()) * 0.5f
             canvas.drawText(label, b.rect.centerX(), ty, textPaint)
+        }
+
+        // Translucent Camera Settings panel (DIST / HGHT / SENS)
+        if (camPanelOpen) {
+            fillPaint.color = Color.argb(205, 16, 12, 16)
+            canvas.drawRoundRect(camPanelRect, 8f * density, 8f * density, fillPaint)
+            strokePaint.color = Color.argb(215, 255, 168, 76)
+            canvas.drawRoundRect(camPanelRect, 8f * density, 8f * density, strokePaint)
+
+            val labels = arrayOf("DIST", "HGHT", "SENS")
+            val vals = floatArrayOf(camDistance, camHeight, camSensitivity)
+            val mins = floatArrayOf(1.2f, 0.55f, 0.25f)
+            val maxs = floatArrayOf(4.5f, 1.80f, 2.50f)
+
+            textPaint.textSize = 10.5f * density
+            val prevAlignCam = textPaint.textAlign
+            for (s in 0..2) {
+                val r = camSliderRects[s]
+                val cy = r.centerY()
+                val frac = ((vals[s] - mins[s]) / (maxs[s] - mins[s])).coerceIn(0f, 1f)
+                val knobX = r.left + r.width() * frac
+                val textY = cy - (textPaint.descent() + textPaint.ascent()) * 0.5f
+
+                textPaint.textAlign = Paint.Align.LEFT
+                canvas.drawText(labels[s], camPanelRect.left + 10f * density, textY, textPaint)
+
+                // Track
+                fillPaint.color = Color.argb(180, 62, 48, 46)
+                val th = 3f * density
+                canvas.drawRoundRect(RectF(r.left, cy - th, r.right, cy + th), th, th, fillPaint)
+
+                // Active fill
+                fillPaint.color = Color.argb(230, 255, 146, 48)
+                canvas.drawRoundRect(RectF(r.left, cy - th, knobX, cy + th), th, th, fillPaint)
+
+                // Thumb
+                fillPaint.color = Color.rgb(255, 232, 172)
+                canvas.drawCircle(knobX, cy, 7f * density, fillPaint)
+
+                textPaint.textAlign = Paint.Align.RIGHT
+                canvas.drawText(
+                    String.format(java.util.Locale.US, "%.2f", vals[s]),
+                    camPanelRect.right - 10f * density,
+                    textY,
+                    textPaint
+                )
+            }
+
+            // Reset button
+            fillPaint.color = Color.argb(190, 92, 40, 28)
+            canvas.drawRoundRect(camResetRect, 4f * density, 4f * density, fillPaint)
+            strokePaint.color = Color.argb(200, 255, 168, 76)
+            canvas.drawRoundRect(camResetRect, 4f * density, 4f * density, strokePaint)
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.textSize = 9.5f * density
+            val ry = camResetRect.centerY() - (textPaint.descent() + textPaint.ascent()) * 0.5f
+            canvas.drawText("RST", camResetRect.centerX(), ry, textPaint)
+            textPaint.textAlign = prevAlignCam
         }
     }
 }

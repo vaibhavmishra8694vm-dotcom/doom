@@ -1,6 +1,9 @@
 //! Core game state machine, FPS movement, weapons, AI, open-world streaming, and combat.
 
 use crate::audio::{AudioQueue, SoundEvent};
+#[cfg(feature = "gpu-renderer")]
+use crate::camera::{compute_crosshair_aim_target, compute_muzzle_aim_angle, AIM_MAX_RANGE};
+use crate::camera::{update_third_person_camera, CameraConfig, CameraState, PITCH_MAX, PITCH_MIN};
 use crate::entities::{Enemy, EnemyKind, Particle, Player, ProjKind, Projectile, Prop, PropKind, WeaponKind};
 #[cfg(feature = "cpu-renderer")]
 use crate::math::rgb_to_abgr;
@@ -50,6 +53,8 @@ impl InputState {
 pub struct Game {
     pub world: World,
     pub player: Player,
+    pub camera_config: CameraConfig,
+    pub camera_state: CameraState,
     pub enemies: Vec<Enemy>,
     pub props: Vec<Prop>,
     pub projectiles: Vec<Projectile>,
@@ -77,6 +82,8 @@ impl Game {
         let mut game = Self {
             world: World::new(seed),
             player: Player::new(),
+            camera_config: CameraConfig::default(),
+            camera_state: CameraState::default(),
             enemies: Vec::new(),
             props: Vec::new(),
             projectiles: Vec::new(),
@@ -98,15 +105,37 @@ impl Game {
             seed_counter: seed,
         };
         game.ingest_world_spawns();
+        game.sync_camera(0.016);
         #[cfg(feature = "cpu-renderer")]
         game.render();
         game
+    }
+
+    pub fn set_camera_config(&mut self, config: CameraConfig) {
+        self.camera_config = config.sanitized();
+    }
+
+    pub fn sync_camera(&mut self, dt: f32) {
+        let p = &self.player;
+        let eff_pitch = clamp(p.camera_pitch + p.pitch_offset * 0.008, PITCH_MIN, PITCH_MAX);
+        update_third_person_camera(
+            &mut self.camera_state,
+            self.camera_config,
+            &self.world,
+            p.x,
+            p.y,
+            p.jump_z * 0.42,
+            p.angle,
+            eff_pitch,
+            dt,
+        );
     }
 
     pub fn start_new_run(&mut self) {
         self.seed_counter = self.seed_counter.wrapping_add(0x1337);
         self.world = World::new(self.seed_counter);
         self.player = Player::new();
+        self.camera_state.reset(self.player.angle);
         self.enemies.clear();
         self.props.clear();
         self.projectiles.clear();
@@ -116,6 +145,7 @@ impl Game {
         self.screen_mode = ScreenMode::Playing;
         self.nearby_prompt.clear();
         self.ingest_world_spawns();
+        self.sync_camera(0.016);
         self.show_banner("SEAL THE DEMON PORTALS!", 3.0);
     }
 
@@ -254,7 +284,8 @@ impl Game {
         p.dash_cooldown = (p.dash_cooldown - dt).max(0.0);
         p.pitch_offset *= (1.0 - dt * 8.0).clamp(0.0, 1.0);
 
-        // Turning (keyboard + mouse)
+        // Turning (keyboard + mouse / touch orbit drag)
+        let sens = self.camera_config.sensitivity;
         let turn_speed = 2.65;
         if input.turn_left {
             p.angle -= turn_speed * dt;
@@ -262,8 +293,19 @@ impl Game {
         if input.turn_right {
             p.angle += turn_speed * dt;
         }
-        p.angle = wrap_angle(p.angle + input.mouse_dx * 0.0028);
-        p.pitch_offset = clamp(p.pitch_offset - input.mouse_dy * 0.09, -36.0, 36.0);
+        p.angle = wrap_angle(p.angle + input.mouse_dx * 0.0028 * sens);
+        #[cfg(feature = "gpu-renderer")]
+        {
+            p.camera_pitch = clamp(
+                p.camera_pitch - input.mouse_dy * 0.0024 * sens,
+                PITCH_MIN,
+                PITCH_MAX,
+            );
+        }
+        #[cfg(not(feature = "gpu-renderer"))]
+        {
+            p.pitch_offset = clamp(p.pitch_offset - input.mouse_dy * 0.09 * sens, -36.0, 36.0);
+        }
 
         // Weapon selection
         if (1..=4).contains(&input.weapon_slot) {
@@ -388,9 +430,33 @@ impl Game {
             }
         }
 
+        // Keep spring-arm camera synchronized with latest player pose before shooting
+        self.sync_camera(dt);
+
         // Firing weapon
         if input.fire && self.player.weapon_cooldown <= 0.0 {
             self.fire_weapon();
+        }
+    }
+
+    fn resolve_aim_angle(&self) -> f32 {
+        #[cfg(feature = "gpu-renderer")]
+        {
+            let target = compute_crosshair_aim_target(
+                self.camera_state.eye,
+                self.camera_state.fwd,
+                self.player.x,
+                self.player.y,
+                &self.world,
+                &self.enemies,
+                &self.props,
+                AIM_MAX_RANGE,
+            );
+            compute_muzzle_aim_angle(self.player.x, self.player.y, target, self.player.angle)
+        }
+        #[cfg(not(feature = "gpu-renderer"))]
+        {
+            self.player.angle
         }
     }
 
@@ -406,6 +472,7 @@ impl Game {
         self.player.weapon_cooldown = w.cooldown();
         self.player.muzzle_flash = 1.0;
 
+        let aim_angle = self.resolve_aim_angle();
         let dmg_mult = self.player.damage_mult();
         match w {
             WeaponKind::Shotgun => {
@@ -414,7 +481,7 @@ impl Game {
                 self.audio.push(SoundEvent::ShotgunFire);
                 for _ in 0..7 {
                     let spread = self.rng.range_f32(-0.11, 0.11);
-                    self.cast_hitscan(self.player.angle + spread, 15.5 * dmg_mult, 14.0);
+                    self.cast_hitscan(aim_angle + spread, 15.5 * dmg_mult, 14.0);
                 }
             }
             WeaponKind::Rifle => {
@@ -422,12 +489,12 @@ impl Game {
                 self.player.pitch_offset += 1.4;
                 self.audio.push(SoundEvent::RifleFire);
                 let spread = self.rng.range_f32(-0.028, 0.028);
-                self.cast_hitscan(self.player.angle + spread, 22.0 * dmg_mult, 22.0);
+                self.cast_hitscan(aim_angle + spread, 22.0 * dmg_mult, 22.0);
             }
             WeaponKind::Plasma => {
                 self.player.recoil = 0.48;
                 self.audio.push(SoundEvent::PlasmaFire);
-                let ang = self.player.angle + self.rng.range_f32(-0.02, 0.02);
+                let ang = aim_angle + self.rng.range_f32(-0.02, 0.02);
                 self.projectiles.push(Projectile {
                     kind: ProjKind::Plasma,
                     from_player: true,
@@ -443,7 +510,7 @@ impl Game {
                 self.player.recoil = 1.15;
                 self.player.pitch_offset += 5.5;
                 self.audio.push(SoundEvent::RocketFire);
-                let ang = self.player.angle;
+                let ang = aim_angle;
                 self.projectiles.push(Projectile {
                     kind: ProjKind::Rocket,
                     from_player: true,
@@ -1157,5 +1224,67 @@ mod tests {
         game.props.push(Prop::new(PropKind::Barrel, 10.6, 10.0));
         game.damage_prop(0, 99.0);
         assert!(game.enemies.is_empty(), "Exploding barrel should kill adjacent Imp");
+    }
+
+    #[cfg(feature = "gpu-renderer")]
+    #[test]
+    fn offset_camera_rifle_shot_hits_enemy_under_crosshair() {
+        let mut game = Game::new(42);
+        game.start_new_run();
+        for z in 2..=18 {
+            for x in 2..=22 {
+                if let Some(t) = game.world.tile_mut(x, z) {
+                    t.kind = crate::world::TileKind::Empty;
+                }
+            }
+        }
+        game.enemies.clear();
+        game.props.clear();
+        game.player.x = 6.0;
+        game.player.y = 10.0;
+        game.player.angle = 0.0;
+        game.player.camera_pitch = 0.0;
+        game.player.weapon = WeaponKind::Rifle;
+        game.sync_camera(0.016);
+
+        // Place an Imp straight down the OFFSET camera crosshair ray (+0.46 right of player)
+        let target_z = game.camera_state.eye[2];
+        assert!(
+            (target_z - game.player.y).abs() > EnemyKind::Imp.radius() * 1.15,
+            "offset camera must differ enough from player centerline"
+        );
+        game.enemies.push(Enemy::new(EnemyKind::Imp, 12.0, target_z, 1.0));
+        let hp_before = game.enemies[0].hp;
+
+        let mut input = InputState::default();
+        input.fire = true;
+        game.update(0.016, &input);
+
+        assert!(
+            game.enemies[0].hp < hp_before,
+            "rifle shot should hit enemy directly under the offset crosshair"
+        );
+    }
+
+    #[cfg(feature = "gpu-renderer")]
+    #[test]
+    fn third_person_pitch_persists_and_clamps() {
+        let mut game = Game::new(42);
+        game.start_new_run();
+        let mut input = InputState::default();
+        input.mouse_dy = -5000.0; // drag strongly upward -> look up
+        game.update(0.016, &input);
+        assert_eq!(game.player.camera_pitch, PITCH_MAX);
+
+        // Pitch must persist when no drag occurs
+        input.clear_edges();
+        for _ in 0..30 {
+            game.update(0.016, &input);
+        }
+        assert_eq!(game.player.camera_pitch, PITCH_MAX);
+
+        input.mouse_dy = 9000.0; // drag strongly downward -> look down
+        game.update(0.016, &input);
+        assert_eq!(game.player.camera_pitch, PITCH_MIN);
     }
 }

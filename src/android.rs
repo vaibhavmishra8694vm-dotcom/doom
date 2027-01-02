@@ -806,16 +806,24 @@ pub extern "system" fn Java_com_example_doom_NativeBridge_nativeSetCharacterPlac
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_example_doom_NativeBridge_nativePlaceCharacter(
+pub extern "system" fn Java_com_example_doom_NativeBridge_nativeSetCameraConfig(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
+    distance: jfloat,
+    height: jfloat,
+    sensitivity: jfloat,
 ) {
-    jni_guard("nativePlaceCharacter", (), || {
+    jni_guard("nativeSetCameraConfig", (), || {
         let mut state_opt = lock_state();
         if let Some(state) = state_opt.as_mut() {
-            if let Some(gpu) = &mut state.gpu {
-                gpu.place_character_in_front(&state.game);
-            }
+            let cfg = crate::camera::CameraConfig {
+                distance,
+                height,
+                shoulder_offset: state.game.camera_config.shoulder_offset,
+                sensitivity,
+            };
+            state.game.set_camera_config(cfg);
+            state.game.sync_camera(0.016);
         }
     });
 }

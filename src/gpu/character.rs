@@ -1,8 +1,11 @@
-//! Player 3D realistic skeletal character loader & GPU skinning renderer (Step 6/50).
+//! Player 3D realistic skeletal character loader, locomotion animation state machine,
+//! & GPU skinning renderer (Steps 6 & 8/50).
 //!
 //! - Loads a rigged multi-material GLB (`assets/characters/player_soldier.glb`) via `gltf`.
 //! - Linear-blend GPU skinning in wgpu (up to 64 joints, 4 influences/vertex).
-//! - Plays only the `idle` animation clip if present; otherwise displays the bind pose.
+//! - Drives `idle`, `walk`, `run`, `sprint`, `jump_start`, `fall`, and `land` clips with
+//!   a speed/ground-state machine, smooth cross-fades, speed-matched foot playback,
+//!   zero horizontal root motion, and backward/strafe aiming support.
 //! - Reuses the existing PBR lighting, IBL, fog, material debug views, and CSM shadows.
 //! - Falls back to a clearly marked mannequin placeholder and logs the reason on load failure.
 
@@ -13,6 +16,280 @@ use super::mat4::Mat4;
 
 pub const MAX_JOINTS: usize = 64;
 pub const TARGET_HEIGHT: f32 = 1.05;
+
+// Locomotion state-machine tuning (matches game.rs speeds: normal=4.85, sprint=7.4, dash=15.0)
+pub const IDLE_SPEED_THRESHOLD: f32 = 0.18;
+pub const WALK_MAX_SPEED: f32 = 2.90;
+pub const RUN_MAX_SPEED: f32 = 6.00;
+pub const WALK_REF_SPEED: f32 = 1.65;
+pub const RUN_REF_SPEED: f32 = 3.60;
+pub const SPRINT_REF_SPEED: f32 = 5.60;
+pub const MAX_STRAFE_YAW_RAD: f32 = 0.5585; // 32 degrees
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum AnimState {
+    Idle = 0,
+    Walk = 1,
+    Run = 2,
+    Sprint = 3,
+    JumpStart = 4,
+    Fall = 5,
+    Land = 6,
+}
+
+impl AnimState {
+    pub const COUNT: usize = 7;
+
+    pub const fn clip_name(self) -> &'static str {
+        match self {
+            AnimState::Idle => "idle",
+            AnimState::Walk => "walk",
+            AnimState::Run => "run",
+            AnimState::Sprint => "sprint",
+            AnimState::JumpStart => "jump_start",
+            AnimState::Fall => "fall",
+            AnimState::Land => "land",
+        }
+    }
+
+    pub const fn is_looping(self) -> bool {
+        !matches!(self, AnimState::JumpStart | AnimState::Land)
+    }
+
+    pub const fn crossfade_duration(self) -> f32 {
+        match self {
+            AnimState::JumpStart => 0.06,
+            AnimState::Land => 0.05,
+            AnimState::Fall => 0.12,
+            AnimState::Idle | AnimState::Walk | AnimState::Run | AnimState::Sprint => 0.14,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AnimInput {
+    pub speed: f32,
+    pub fwd_vel: f32,
+    pub right_vel: f32,
+    pub jump_y: f32,
+    pub jump_vz: f32,
+    pub dt: f32,
+    pub teleported: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AnimStateMachine {
+    pub state: AnimState,
+    pub prev_state: AnimState,
+    pub phase: f32,
+    pub blend_alpha: f32,
+    pub blend_duration: f32,
+    pub playback_rate: f32,
+    pub dir_sign: f32,
+    pub strafe_yaw: f32,
+    was_on_ground: bool,
+    clip_durations: [f32; AnimState::COUNT],
+}
+
+#[inline]
+pub fn smoothstep01(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+impl Default for AnimStateMachine {
+    fn default() -> Self {
+        Self::new([2.0, 1.333, 0.933, 0.667, 0.34, 2.5, 0.76])
+    }
+}
+
+impl AnimStateMachine {
+    pub fn new(clip_durations: [f32; AnimState::COUNT]) -> Self {
+        Self {
+            state: AnimState::Idle,
+            prev_state: AnimState::Idle,
+            phase: 0.0,
+            blend_alpha: 1.0,
+            blend_duration: 0.14,
+            playback_rate: 1.0,
+            dir_sign: 1.0,
+            strafe_yaw: 0.0,
+            was_on_ground: true,
+            clip_durations,
+        }
+    }
+
+    pub fn from_asset(asset: &CharacterAsset) -> Self {
+        let mut durs = [2.0, 1.333, 0.933, 0.667, 0.34, 2.5, 0.76];
+        let states = [
+            AnimState::Idle,
+            AnimState::Walk,
+            AnimState::Run,
+            AnimState::Sprint,
+            AnimState::JumpStart,
+            AnimState::Fall,
+            AnimState::Land,
+        ];
+        for s in states {
+            if let Some(c) = asset.clip_for_state(s) {
+                durs[s as usize] = c.duration.max(0.05);
+            }
+        }
+        Self::new(durs)
+    }
+
+    /// Returns `(prev_weight, curr_weight)` normalized so `prev_weight + curr_weight == 1.0`.
+    pub fn blend_weights(&self) -> (f32, f32) {
+        let curr = smoothstep01(self.blend_alpha);
+        (1.0 - curr, curr)
+    }
+
+    fn transition_to(&mut self, next: AnimState, duration_override: Option<f32>) -> bool {
+        if self.state == next {
+            return false;
+        }
+        self.prev_state = self.state;
+        self.state = next;
+        self.phase = 0.0;
+        self.blend_alpha = 0.0;
+        self.blend_duration = duration_override
+            .unwrap_or_else(|| next.crossfade_duration())
+            .max(0.01);
+        true
+    }
+
+    /// Advances the locomotion state machine. Returns `true` if a state transition occurred
+    /// this tick (signaling the renderer to snapshot the current blended pose for cross-fading).
+    pub fn update(&mut self, input: AnimInput) -> bool {
+        let dt = input.dt.clamp(0.0, 0.1);
+        if input.teleported {
+            self.state = AnimState::Idle;
+            self.prev_state = AnimState::Idle;
+            self.phase = 0.0;
+            self.blend_alpha = 1.0;
+            self.playback_rate = 1.0;
+            self.dir_sign = 1.0;
+            self.strafe_yaw = 0.0;
+            self.was_on_ground = true;
+            return false;
+        }
+
+        let speed = input.speed.max(0.0);
+        let on_ground = input.jump_y <= 0.005 && input.jump_vz <= 0.001;
+        let moving = speed >= IDLE_SPEED_THRESHOLD;
+        let mut transitioned = false;
+
+        let locomotion = if !moving {
+            AnimState::Idle
+        } else if speed < WALK_MAX_SPEED {
+            AnimState::Walk
+        } else if speed < RUN_MAX_SPEED {
+            AnimState::Run
+        } else {
+            AnimState::Sprint
+        };
+
+        // Ground / airborne state transitions take priority over locomotion changes
+        if self.was_on_ground && !on_ground {
+            if input.jump_vz > 0.05 {
+                transitioned = self.transition_to(AnimState::JumpStart, None);
+            } else {
+                transitioned = self.transition_to(AnimState::Fall, None);
+            }
+        } else if !self.was_on_ground && on_ground {
+            transitioned = self.transition_to(AnimState::Land, None);
+        } else if !on_ground {
+            match self.state {
+                AnimState::JumpStart => {
+                    let dur = self.clip_durations[AnimState::JumpStart as usize];
+                    if self.phase >= dur * 0.92 || input.jump_vz < -0.15 {
+                        transitioned = self.transition_to(AnimState::Fall, None);
+                    }
+                }
+                AnimState::Fall => {}
+                _ => {
+                    transitioned = self.transition_to(AnimState::Fall, None);
+                }
+            }
+        } else {
+            // On ground
+            match self.state {
+                AnimState::Land => {
+                    let min_land: f32 = if moving { 0.20 } else { 0.45 };
+                    let clip_dur = self.clip_durations[AnimState::Land as usize];
+                    if self.phase >= min_land.min(clip_dur) {
+                        let fade = if moving { 0.09 } else { 0.14 };
+                        transitioned = self.transition_to(locomotion, Some(fade));
+                    }
+                }
+                _ => {
+                    if self.state != locomotion {
+                        transitioned = self.transition_to(locomotion, None);
+                    }
+                }
+            }
+        }
+        self.was_on_ground = on_ground;
+
+        // Direction sign & lower-body strafe twist for backwards / sideways aiming movement
+        let (target_dir_sign, target_strafe_yaw) = if on_ground && moving {
+            let moving_back = input.fwd_vel < -0.25 * speed;
+            let sign = if moving_back { -1.0 } else { 1.0 };
+            let fwd_abs = input.fwd_vel.abs().max(0.05);
+            // Right strafe (+right_vel) twists pelvis -Y (toward character right -X),
+            // while spine counter-rotates +Y so upper body & weapon stay aimed straight.
+            let raw_angle = (-input.right_vel).atan2(fwd_abs);
+            let twist = if moving_back { -raw_angle } else { raw_angle };
+            (sign, twist.clamp(-MAX_STRAFE_YAW_RAD, MAX_STRAFE_YAW_RAD))
+        } else {
+            (1.0, 0.0)
+        };
+        self.dir_sign = target_dir_sign;
+        let twist_alpha = (1.0 - (-10.0 * dt).exp()).clamp(0.0, 1.0);
+        self.strafe_yaw += (target_strafe_yaw - self.strafe_yaw) * twist_alpha;
+        if self.strafe_yaw.abs() < 1e-4 && target_strafe_yaw == 0.0 {
+            self.strafe_yaw = 0.0;
+        }
+
+        // Speed-matched playback rate so foot stride matches ground movement speed
+        self.playback_rate = match self.state {
+            AnimState::Idle | AnimState::Fall => 1.0,
+            AnimState::JumpStart => 1.0,
+            AnimState::Land => {
+                if moving {
+                    1.65
+                } else {
+                    1.15
+                }
+            }
+            AnimState::Walk => (speed / WALK_REF_SPEED).clamp(0.65, 1.85),
+            AnimState::Run => (speed / RUN_REF_SPEED).clamp(0.80, 1.65),
+            AnimState::Sprint => (speed / SPRINT_REF_SPEED).clamp(0.85, 1.65),
+        };
+
+        // Advance clip phase (negated for reverse backward cycle; clamped for one-shots)
+        let dur = self.clip_durations[self.state as usize].max(0.05);
+        if self.state.is_looping() {
+            let signed_rate = match self.state {
+                AnimState::Walk | AnimState::Run | AnimState::Sprint => {
+                    self.playback_rate * self.dir_sign
+                }
+                _ => self.playback_rate,
+            };
+            self.phase = (self.phase + dt * signed_rate).rem_euclid(dur);
+        } else {
+            self.phase = (self.phase + dt * self.playback_rate).min(dur);
+        }
+
+        // Advance cross-fade blend factor smoothly toward 1.0
+        if self.blend_alpha < 1.0 {
+            self.blend_alpha = (self.blend_alpha + dt / self.blend_duration).min(1.0);
+        }
+
+        transitioned
+    }
+}
 
 fn log_char(msg: &str) {
     #[cfg(target_os = "android")]
@@ -101,6 +378,11 @@ pub struct CharacterAsset {
     pub joints: Vec<usize>,
     pub inverse_bind_matrices: Vec<Mat4>,
     pub idle_clip: Option<AnimClip>,
+    pub clips: Vec<AnimClip>,
+    pub root_node: Option<usize>,
+    pub pelvis_node: Option<usize>,
+    pub spine_01_node: Option<usize>,
+    pub spine_02_node: Option<usize>,
     pub missing_textures: u32,
     pub min_y: f32,
     pub max_y: f32,
@@ -224,8 +506,130 @@ fn find_keyframe_span(times: &[f32], t: f32) -> (usize, usize, f32) {
     (lo, hi, ((t - times[lo]) / dt).clamp(0.0, 1.0))
 }
 
+fn quat_yaw(angle: f32) -> [f32; 4] {
+    let h = angle * 0.5;
+    [0.0, h.sin(), 0.0, h.cos()]
+}
+
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+fn quat_conj(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
 impl CharacterAsset {
-    pub fn evaluate_pose(&self, time_sec: f32, out_joints: &mut [Mat4; MAX_JOINTS]) {
+    pub fn find_clip(&self, name: &str) -> Option<&AnimClip> {
+        self.clips
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+            .or_else(|| {
+                if name.eq_ignore_ascii_case("idle") {
+                    self.idle_clip.as_ref()
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub fn clip_for_state(&self, state: AnimState) -> Option<&AnimClip> {
+        let fallback_order: &[&str] = match state {
+            AnimState::Idle => &["idle"],
+            AnimState::Walk => &["walk", "run", "idle"],
+            AnimState::Run => &["run", "sprint", "walk", "idle"],
+            AnimState::Sprint => &["sprint", "run", "walk", "idle"],
+            AnimState::JumpStart => &["jump_start", "fall", "idle"],
+            AnimState::Fall => &["fall", "jump_start", "idle"],
+            AnimState::Land => &["land", "idle"],
+        };
+        for name in fallback_order {
+            if let Some(c) = self.find_clip(name) {
+                return Some(c);
+            }
+        }
+        self.idle_clip.as_ref()
+    }
+
+    pub fn evaluate_clip_local_trs(
+        &self,
+        clip: Option<&AnimClip>,
+        time_sec: f32,
+        loop_clip: bool,
+        out_t: &mut [[f32; 3]],
+        out_r: &mut [[f32; 4]],
+        out_s: &mut [[f32; 3]],
+    ) {
+        let n = self.nodes.len();
+        for i in 0..n {
+            out_t[i] = self.nodes[i].translation;
+            out_r[i] = self.nodes[i].rotation;
+            out_s[i] = self.nodes[i].scale;
+        }
+        if let Some(clip) = clip {
+            let t = if clip.duration > 1e-4 {
+                if loop_clip {
+                    time_sec.rem_euclid(clip.duration)
+                } else {
+                    time_sec.clamp(0.0, clip.duration)
+                }
+            } else {
+                0.0
+            };
+            for ch in &clip.channels {
+                if ch.node >= n {
+                    continue;
+                }
+                // Lock Root bone against any horizontal or rotational root-motion drift
+                if self.root_node == Some(ch.node) {
+                    continue;
+                }
+                let (i0, i1, raw_u) = find_keyframe_span(&ch.times, t);
+                let u = if ch.step { 0.0 } else { raw_u };
+                match &ch.values {
+                    AnimValues::Translation(vals) if !vals.is_empty() => {
+                        out_t[ch.node] = vec3_lerp(
+                            vals[i0.min(vals.len() - 1)],
+                            vals[i1.min(vals.len() - 1)],
+                            u,
+                        );
+                    }
+                    AnimValues::Rotation(vals) if !vals.is_empty() => {
+                        out_r[ch.node] = quat_slerp(
+                            vals[i0.min(vals.len() - 1)],
+                            vals[i1.min(vals.len() - 1)],
+                            u,
+                        );
+                    }
+                    AnimValues::Scale(vals) if !vals.is_empty() => {
+                        out_s[ch.node] = vec3_lerp(
+                            vals[i0.min(vals.len() - 1)],
+                            vals[i1.min(vals.len() - 1)],
+                            u,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Computes final GPU skinning matrices from blended local TRS arrays, optionally
+    /// twisting `pelvis` toward the strafe direction while counter-rotating `spine_01` and
+    /// `spine_02` so the chest, head, shoulders, and weapon stay aimed straight forward.
+    pub fn solve_skin_matrices(
+        &self,
+        locals_t: &[[f32; 3]],
+        locals_r: &[[f32; 4]],
+        locals_s: &[[f32; 3]],
+        strafe_yaw_rad: f32,
+        out_joints: &mut [Mat4; MAX_JOINTS],
+    ) {
         for slot in out_joints.iter_mut() {
             *slot = Mat4::identity();
         }
@@ -234,39 +638,56 @@ impl CharacterAsset {
             return;
         }
 
-        let mut locals_t: Vec<[f32; 3]> = self.nodes.iter().map(|nd| nd.translation).collect();
-        let mut locals_r: Vec<[f32; 4]> = self.nodes.iter().map(|nd| nd.rotation).collect();
-        let mut locals_s: Vec<[f32; 3]> = self.nodes.iter().map(|nd| nd.scale).collect();
-
-        if let Some(clip) = &self.idle_clip {
-            let t = if clip.duration > 1e-4 {
-                time_sec.rem_euclid(clip.duration)
-            } else {
-                0.0
-            };
-            for ch in &clip.channels {
-                if ch.node >= n {
-                    continue;
+        // Convert optional world-space strafe yaw twists into local-space rotations on the
+        // pelvis / lower spine before building local matrices.
+        let mut adj_r: Vec<[f32; 4]> = locals_r.to_vec();
+        if strafe_yaw_rad.abs() > 1e-4 {
+            // Helper to compute current global rotation of a node before modification
+            let get_orig_glob_r = |idx: usize, rs: &[[f32; 4]]| -> [f32; 4] {
+                let mut chain = [0usize; 32];
+                let mut len = 0usize;
+                let mut cur = Some(idx);
+                while let Some(ci) = cur {
+                    if len >= chain.len() {
+                        break;
+                    }
+                    chain[len] = ci;
+                    len += 1;
+                    cur = self.nodes[ci].parent;
                 }
-                let (i0, i1, raw_u) = find_keyframe_span(&ch.times, t);
-                let u = if ch.step { 0.0 } else { raw_u };
-                match &ch.values {
-                    AnimValues::Translation(vals) if !vals.is_empty() => {
-                        locals_t[ch.node] = vec3_lerp(vals[i0.min(vals.len() - 1)], vals[i1.min(vals.len() - 1)], u);
+                let mut gr = [0.0, 0.0, 0.0, 1.0];
+                for k in (0..len).rev() {
+                    gr = quat_normalize(quat_mul(gr, rs[chain[k]]));
+                }
+                gr
+            };
+
+            let apply_world_yaw = |rs: &mut [[f32; 4]], node: usize, yaw: f32| {
+                let parent_gr = self.nodes[node]
+                    .parent
+                    .map(|p| get_orig_glob_r(p, rs))
+                    .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                let old_gr = quat_normalize(quat_mul(parent_gr, rs[node]));
+                let new_gr = quat_normalize(quat_mul(quat_yaw(yaw), old_gr));
+                rs[node] = quat_normalize(quat_mul(quat_conj(parent_gr), new_gr));
+            };
+
+            if let Some(pelvis) = self.pelvis_node {
+                apply_world_yaw(&mut adj_r, pelvis, strafe_yaw_rad);
+                match (self.spine_01_node, self.spine_02_node) {
+                    (Some(s1), Some(s2)) => {
+                        apply_world_yaw(&mut adj_r, s1, -strafe_yaw_rad * 0.6);
+                        apply_world_yaw(&mut adj_r, s2, -strafe_yaw_rad * 0.4);
                     }
-                    AnimValues::Rotation(vals) if !vals.is_empty() => {
-                        locals_r[ch.node] = quat_slerp(vals[i0.min(vals.len() - 1)], vals[i1.min(vals.len() - 1)], u);
-                    }
-                    AnimValues::Scale(vals) if !vals.is_empty() => {
-                        locals_s[ch.node] = vec3_lerp(vals[i0.min(vals.len() - 1)], vals[i1.min(vals.len() - 1)], u);
+                    (Some(s1), None) => {
+                        apply_world_yaw(&mut adj_r, s1, -strafe_yaw_rad);
                     }
                     _ => {}
                 }
             }
         }
-
         let local_mats: Vec<Mat4> = (0..n)
-            .map(|i| trs_to_mat4(locals_t[i], locals_r[i], locals_s[i]))
+            .map(|i| trs_to_mat4(locals_t[i], adj_r[i], locals_s[i]))
             .collect();
         let mut global_mats: Vec<Option<Mat4>> = vec![None; n];
 
@@ -310,6 +731,15 @@ impl CharacterAsset {
                 out_joints[j_idx] = g.mul(ibm);
             }
         }
+    }
+
+    pub fn evaluate_pose(&self, time_sec: f32, out_joints: &mut [Mat4; MAX_JOINTS]) {
+        let n = self.nodes.len();
+        let mut lt = vec![[0.0f32; 3]; n];
+        let mut lr = vec![[0.0f32, 0.0, 0.0, 1.0]; n];
+        let mut ls = vec![[1.0f32; 3]; n];
+        self.evaluate_clip_local_trs(self.idle_clip.as_ref(), time_sec, true, &mut lt, &mut lr, &mut ls);
+        self.solve_skin_matrices(&lt, &lr, &ls, 0.0, out_joints);
     }
 }
 
@@ -595,52 +1025,66 @@ pub fn load_character_glb(
         return Err("GLB contained no renderable mesh geometry".to_string());
     }
 
-    let idle_clip = gltf
-        .animations()
-        .find(|a| a.name().map(|n| n.eq_ignore_ascii_case("idle")).unwrap_or(false))
-        .map(|anim| {
-            let mut duration = 0.0f32;
-            let mut channels = Vec::new();
-            for ch in anim.channels() {
-                let reader = ch.reader(get_buffer);
-                let Some(times_iter) = reader.read_inputs() else {
-                    continue;
-                };
-                let times: Vec<f32> = times_iter.collect();
-                if times.is_empty() {
-                    continue;
-                }
-                if let Some(&last_t) = times.last() {
-                    if last_t > duration {
-                        duration = last_t;
-                    }
-                }
-                let values = match reader.read_outputs() {
-                    Some(gltf::animation::util::ReadOutputs::Translations(it)) => {
-                        AnimValues::Translation(it.collect())
-                    }
-                    Some(gltf::animation::util::ReadOutputs::Rotations(it)) => {
-                        AnimValues::Rotation(it.into_f32().collect())
-                    }
-                    Some(gltf::animation::util::ReadOutputs::Scales(it)) => {
-                        AnimValues::Scale(it.collect())
-                    }
-                    _ => continue,
-                };
-                let step = ch.sampler().interpolation() == gltf::animation::Interpolation::Step;
-                channels.push(AnimChannel {
-                    node: ch.target().node().index(),
-                    times,
-                    values,
-                    step,
-                });
+    let mut clips: Vec<AnimClip> = Vec::new();
+    for anim in gltf.animations() {
+        let mut duration = 0.0f32;
+        let mut channels = Vec::new();
+        for ch in anim.channels() {
+            let reader = ch.reader(get_buffer);
+            let Some(times_iter) = reader.read_inputs() else {
+                continue;
+            };
+            let times: Vec<f32> = times_iter.collect();
+            if times.is_empty() {
+                continue;
             }
-            AnimClip {
-                name: anim.name().unwrap_or("idle").to_string(),
+            if let Some(&last_t) = times.last() {
+                if last_t > duration {
+                    duration = last_t;
+                }
+            }
+            let values = match reader.read_outputs() {
+                Some(gltf::animation::util::ReadOutputs::Translations(it)) => {
+                    AnimValues::Translation(it.collect())
+                }
+                Some(gltf::animation::util::ReadOutputs::Rotations(it)) => {
+                    AnimValues::Rotation(it.into_f32().collect())
+                }
+                Some(gltf::animation::util::ReadOutputs::Scales(it)) => {
+                    AnimValues::Scale(it.collect())
+                }
+                _ => continue,
+            };
+            let step = ch.sampler().interpolation() == gltf::animation::Interpolation::Step;
+            channels.push(AnimChannel {
+                node: ch.target().node().index(),
+                times,
+                values,
+                step,
+            });
+        }
+        if !channels.is_empty() {
+            clips.push(AnimClip {
+                name: anim.name().unwrap_or("clip").to_string(),
                 duration,
                 channels,
-            }
-        });
+            });
+        }
+    }
+    let idle_clip = clips
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case("idle"))
+        .cloned();
+
+    let find_node = |target: &str| -> Option<usize> {
+        gltf.nodes()
+            .find(|nd| nd.name().map(|s| s.eq_ignore_ascii_case(target)).unwrap_or(false))
+            .map(|nd| nd.index())
+    };
+    let root_node = find_node("Root");
+    let pelvis_node = find_node("pelvis");
+    let spine_01_node = find_node("spine_01");
+    let spine_02_node = find_node("spine_02");
 
     let height = (max_y - min_y).max(0.05);
     let scale = TARGET_HEIGHT / height;
@@ -660,6 +1104,11 @@ pub fn load_character_glb(
         joints,
         inverse_bind_matrices,
         idle_clip,
+        clips,
+        root_node,
+        pelvis_node,
+        spine_01_node,
+        spine_02_node,
         missing_textures,
         min_y,
         max_y,
@@ -740,6 +1189,11 @@ pub fn placeholder_character(reason: &str) -> CharacterAsset {
         joints: vec![0],
         inverse_bind_matrices: vec![Mat4::identity()],
         idle_clip: None,
+        clips: Vec::new(),
+        root_node: None,
+        pelvis_node: None,
+        spine_01_node: None,
+        spine_02_node: None,
         missing_textures: 1,
         min_y: 0.0,
         max_y: 0.97,
@@ -791,6 +1245,18 @@ pub struct CharacterRenderer {
     pub placed_pos: Option<[f32; 3]>,
     pub placed_yaw: f32,
     pub anim_time: f32,
+    pub anim_sm: AnimStateMachine,
+    prev_world_pos: Option<[f32; 2]>,
+    last_game_time: Option<f32>,
+    pose_from_t: Vec<[f32; 3]>,
+    pose_from_r: Vec<[f32; 4]>,
+    pose_from_s: Vec<[f32; 3]>,
+    pose_curr_t: Vec<[f32; 3]>,
+    pose_curr_r: Vec<[f32; 4]>,
+    pose_curr_s: Vec<[f32; 3]>,
+    pose_blend_t: Vec<[f32; 3]>,
+    pose_blend_r: Vec<[f32; 4]>,
+    pose_blend_s: Vec<[f32; 3]>,
 }
 
 fn upload_submeshes(
@@ -1157,6 +1623,12 @@ impl CharacterRenderer {
             })
         });
 
+        let node_count = initial_asset.nodes.len();
+        let anim_sm = AnimStateMachine::from_asset(&initial_asset);
+        let init_t = vec![[0.0f32; 3]; node_count];
+        let init_r = vec![[0.0f32, 0.0, 0.0, 1.0]; node_count];
+        let init_s = vec![[1.0f32; 3]; node_count];
+
         Self {
             scene_pipeline,
             shadow_pipeline,
@@ -1173,6 +1645,18 @@ impl CharacterRenderer {
             placed_pos: None,
             placed_yaw: 0.0,
             anim_time: 0.0,
+            anim_sm,
+            prev_world_pos: None,
+            last_game_time: None,
+            pose_from_t: init_t.clone(),
+            pose_from_r: init_r.clone(),
+            pose_from_s: init_s.clone(),
+            pose_curr_t: init_t.clone(),
+            pose_curr_r: init_r.clone(),
+            pose_curr_s: init_s.clone(),
+            pose_blend_t: init_t,
+            pose_blend_r: init_r,
+            pose_blend_s: init_s,
         }
     }
 
@@ -1183,20 +1667,43 @@ impl CharacterRenderer {
         self.submeshes.clear(); // Drop impl destroys previous textures cleanly
         let submeshes = upload_submeshes(device, queue, &self.char_bgl, &self.skin_buf, &self.sampler, &asset);
         let (vb, ib, total_count) = upload_mesh_buffers(device, &asset);
+        let n = asset.nodes.len();
         self.submeshes = submeshes;
         self.vertex_buf = vb;
         self.index_buf = ib;
         self.total_index_count = total_count;
         self.asset = asset;
         self.anim_time = 0.0;
+        self.anim_sm = AnimStateMachine::from_asset(&self.asset);
+        self.prev_world_pos = None;
+        self.last_game_time = None;
+        self.pose_from_t.resize(n, [0.0; 3]);
+        self.pose_from_r.resize(n, [0.0, 0.0, 0.0, 1.0]);
+        self.pose_from_s.resize(n, [1.0; 3]);
+        self.pose_curr_t.resize(n, [0.0; 3]);
+        self.pose_curr_r.resize(n, [0.0, 0.0, 0.0, 1.0]);
+        self.pose_curr_s.resize(n, [1.0; 3]);
+        self.pose_blend_t.resize(n, [0.0; 3]);
+        self.pose_blend_r.resize(n, [0.0, 0.0, 0.0, 1.0]);
+        self.pose_blend_s.resize(n, [1.0; 3]);
+        for i in 0..n {
+            let nd = &self.asset.nodes[i];
+            self.pose_blend_t[i] = nd.translation;
+            self.pose_blend_r[i] = nd.rotation;
+            self.pose_blend_s[i] = nd.scale;
+            self.pose_from_t[i] = nd.translation;
+            self.pose_from_r[i] = nd.rotation;
+            self.pose_from_s[i] = nd.scale;
+        }
+        let clip_names: Vec<&str> = self.asset.clips.iter().map(|c| c.name.as_str()).collect();
         log_char(&format!(
-            "Character active: '{}' ({} verts, {} tris, {} parts, {} joints, idle={}, missing_tex={}, placeholder={})",
+            "Character active: '{}' ({} verts, {} tris, {} parts, {} joints, clips={:?}, missing_tex={}, placeholder={})",
             self.asset.name,
             self.asset.vertices.len(),
             self.asset.indices.len() / 3,
             self.asset.submeshes.len(),
             self.asset.joints.len(),
-            self.asset.idle_clip.is_some(),
+            clip_names,
             self.asset.missing_textures,
             self.asset.is_placeholder
         ));
@@ -1218,6 +1725,125 @@ impl CharacterRenderer {
         } else {
             "ON"
         }
+    }
+
+    /// Updates the locomotion state machine using real post-collision horizontal velocity,
+    /// ground state, and facing yaw, cross-fades poses smoothly without allocations, and
+    /// uploads skinning matrices to the GPU uniform buffer.
+    pub fn prepare_animated(
+        &mut self,
+        queue: &wgpu::Queue,
+        game_time: f32,
+        world_x: f32,
+        jump_y: f32,
+        jump_vz: f32,
+        world_z: f32,
+        model_yaw: f32,
+    ) -> bool {
+        self.set_pose(world_x, jump_y, world_z, model_yaw);
+        let Some(pos) = self.placed_pos else {
+            return false;
+        };
+
+        let dt = match self.last_game_time {
+            Some(prev) => (game_time - prev).clamp(0.0, 0.05),
+            None => 0.0,
+        };
+        self.last_game_time = Some(game_time);
+        self.anim_time = game_time;
+
+        let (vx, vz, teleported) = match self.prev_world_pos {
+            Some([px, pz]) => {
+                let dx = world_x - px;
+                let dz = world_z - pz;
+                let dist = dx.hypot(dz);
+                if dist > 2.5 {
+                    (0.0, 0.0, true)
+                } else if dt > 1e-4 {
+                    (dx / dt, dz / dt, false)
+                } else {
+                    (0.0, 0.0, false)
+                }
+            }
+            None => (0.0, 0.0, true),
+        };
+        self.prev_world_pos = Some([world_x, world_z]);
+
+        let transitioned = if dt <= 1e-5 && !teleported {
+            false
+        } else {
+            let speed = vx.hypot(vz);
+            // Right-handed Y-up basis matching model_matrix_y_yaw:
+            // local +Z (forward) = (sin(yaw), cos(yaw)); character right (-local X) = (-cos(yaw), sin(yaw))
+            let fwd_x = model_yaw.sin();
+            let fwd_z = model_yaw.cos();
+            let right_x = -model_yaw.cos();
+            let right_z = model_yaw.sin();
+            let fwd_vel = vx * fwd_x + vz * fwd_z;
+            let right_vel = vx * right_x + vz * right_z;
+
+            self.anim_sm.update(AnimInput {
+                speed,
+                fwd_vel,
+                right_vel,
+                jump_y,
+                jump_vz,
+                dt,
+                teleported,
+            })
+        };
+
+        // Snapshot previous blended pose on state change so even rapid mid-fade interrupts are C0-continuous
+        if transitioned {
+            self.pose_from_t.copy_from_slice(&self.pose_blend_t);
+            self.pose_from_r.copy_from_slice(&self.pose_blend_r);
+            self.pose_from_s.copy_from_slice(&self.pose_blend_s);
+        }
+
+        let clip = self.asset.clip_for_state(self.anim_sm.state);
+        let loop_clip = self.anim_sm.state.is_looping();
+        let (_, curr_w) = self.anim_sm.blend_weights();
+        let n = self.asset.nodes.len();
+
+        if curr_w < 0.999 && n > 0 {
+            self.asset.evaluate_clip_local_trs(
+                clip,
+                self.anim_sm.phase,
+                loop_clip,
+                &mut self.pose_curr_t,
+                &mut self.pose_curr_r,
+                &mut self.pose_curr_s,
+            );
+            for i in 0..n {
+                self.pose_blend_t[i] = vec3_lerp(self.pose_from_t[i], self.pose_curr_t[i], curr_w);
+                self.pose_blend_r[i] = quat_slerp(self.pose_from_r[i], self.pose_curr_r[i], curr_w);
+                self.pose_blend_s[i] = vec3_lerp(self.pose_from_s[i], self.pose_curr_s[i], curr_w);
+            }
+        } else {
+            self.asset.evaluate_clip_local_trs(
+                clip,
+                self.anim_sm.phase,
+                loop_clip,
+                &mut self.pose_blend_t,
+                &mut self.pose_blend_r,
+                &mut self.pose_blend_s,
+            );
+        }
+
+        self.asset.solve_skin_matrices(
+            &self.pose_blend_t,
+            &self.pose_blend_r,
+            &self.pose_blend_s,
+            self.anim_sm.strafe_yaw,
+            &mut self.joint_mats,
+        );
+        let model = model_matrix_y_yaw(pos, self.placed_yaw, self.asset.scale);
+        let u = SkinUniform {
+            model: model.0,
+            joints: self.joint_mats.map(|m| m.0),
+        };
+        queue.write_buffer(&self.skin_buf, 0, bytemuck::bytes_of(&u));
+        true
     }
 
     pub fn prepare(&mut self, queue: &wgpu::Queue, time_sec: f32) -> bool {
@@ -1334,6 +1960,68 @@ mod tests {
         assert!(grounded_y.abs() < 1e-5);
         let world_h = (asset.max_y - asset.min_y) * asset.scale;
         assert!((world_h - TARGET_HEIGHT).abs() < 1e-3);
+
+        // Step 8: all 7 movement clips must be embedded, valid, animate joints, and have zero root drift
+        let root_idx = asset.root_node.expect("Root node must exist");
+        let pelvis_idx = asset.pelvis_node.expect("pelvis node must exist");
+        let n = asset.nodes.len();
+        let mut lt = vec![[0.0f32; 3]; n];
+        let mut lr = vec![[0.0f32, 0.0, 0.0, 1.0]; n];
+        let mut ls = vec![[1.0f32; 3]; n];
+        let rest_pelvis = asset.nodes[pelvis_idx].translation;
+        let rest_root = asset.nodes[root_idx].translation;
+        for state in [
+            AnimState::Idle,
+            AnimState::Walk,
+            AnimState::Run,
+            AnimState::Sprint,
+            AnimState::JumpStart,
+            AnimState::Fall,
+            AnimState::Land,
+        ] {
+            let c = asset
+                .find_clip(state.clip_name())
+                .unwrap_or_else(|| panic!("missing clip '{}'", state.clip_name()));
+            assert!(c.duration > 0.2, "clip '{}' too short: {}", c.name, c.duration);
+            let mut j0 = [Mat4::identity(); MAX_JOINTS];
+            let mut jq = [Mat4::identity(); MAX_JOINTS];
+            asset.evaluate_clip_local_trs(Some(c), 0.0, state.is_looping(), &mut lt, &mut lr, &mut ls);
+            assert!(
+                (lt[root_idx][0] - rest_root[0]).abs() < 1e-5
+                    && (lt[root_idx][2] - rest_root[2]).abs() < 1e-5,
+                "Root bone drifted in '{}'",
+                c.name
+            );
+            assert!(
+                (lt[pelvis_idx][0] - rest_pelvis[0]).abs() < 1e-4
+                    && (lt[pelvis_idx][1] - rest_pelvis[1]).abs() < 1e-4,
+                "pelvis horizontal drift in '{}': {:?}",
+                c.name,
+                lt[pelvis_idx]
+            );
+            asset.solve_skin_matrices(&lt, &lr, &ls, 0.0, &mut j0);
+            asset.evaluate_clip_local_trs(
+                Some(c),
+                c.duration * 0.35,
+                state.is_looping(),
+                &mut lt,
+                &mut lr,
+                &mut ls,
+            );
+            asset.solve_skin_matrices(&lt, &lr, &ls, 0.0, &mut jq);
+            let mut clip_moved = false;
+            for j in 0..asset.joints.len() {
+                for col in 0..4 {
+                    for row in 0..4 {
+                        assert!(jq[j].0[col][row].is_finite());
+                        if (j0[j].0[col][row] - jq[j].0[col][row]).abs() > 1e-4 {
+                            clip_moved = true;
+                        }
+                    }
+                }
+            }
+            assert!(clip_moved, "clip '{}' did not animate any joint", c.name);
+        }
     }
 
     #[test]
@@ -1352,5 +2040,153 @@ mod tests {
         let fwd = m.transform_point(super::super::mat4::Vec3::new(0.0, 0.0, 1.0));
         assert!((fwd[0] - 2.0).abs() < 1e-5, "x={}", fwd[0]);
         assert!((fwd[2] - 2.0).abs() < 1e-5, "z={}", fwd[2]);
+    }
+
+    #[test]
+    fn anim_state_machine_transitions_cover_all_states() {
+        let mut sm = AnimStateMachine::default();
+        assert_eq!(sm.state, AnimState::Idle);
+
+        // Slow walk
+        assert!(sm.update(AnimInput { speed: 1.5, fwd_vel: 1.5, dt: 0.016, ..Default::default() }));
+        assert_eq!(sm.state, AnimState::Walk);
+
+        // Normal move speed (4.85) -> Run
+        assert!(sm.update(AnimInput { speed: 4.85, fwd_vel: 4.85, dt: 0.016, ..Default::default() }));
+        assert_eq!(sm.state, AnimState::Run);
+
+        // Sprint speed (7.4) -> Sprint
+        assert!(sm.update(AnimInput { speed: 7.4, fwd_vel: 7.4, dt: 0.016, ..Default::default() }));
+        assert_eq!(sm.state, AnimState::Sprint);
+
+        // Wall-blocked speed drops to 0 -> Idle
+        assert!(sm.update(AnimInput { speed: 0.0, fwd_vel: 0.0, dt: 0.016, ..Default::default() }));
+        assert_eq!(sm.state, AnimState::Idle);
+
+        // Jump takeoff -> JumpStart
+        assert!(sm.update(AnimInput { speed: 4.85, fwd_vel: 4.85, jump_y: 0.04, jump_vz: 2.5, dt: 0.016, ..Default::default() }));
+        assert_eq!(sm.state, AnimState::JumpStart);
+
+        // Descending mid-air -> Fall
+        assert!(sm.update(AnimInput { speed: 4.85, fwd_vel: 4.85, jump_y: 0.16, jump_vz: -0.4, dt: 0.016, ..Default::default() }));
+        assert_eq!(sm.state, AnimState::Fall);
+
+        // Touchdown -> Land
+        assert!(sm.update(AnimInput { speed: 4.85, fwd_vel: 4.85, jump_y: 0.0, jump_vz: 0.0, dt: 0.016, ..Default::default() }));
+        assert_eq!(sm.state, AnimState::Land);
+
+        // Moving after landing exits Land briskly back into Run
+        for _ in 0..15 {
+            sm.update(AnimInput { speed: 4.85, fwd_vel: 4.85, jump_y: 0.0, jump_vz: 0.0, dt: 0.016, ..Default::default() });
+        }
+        assert_eq!(sm.state, AnimState::Run);
+
+        // Teleport resets immediately to Idle with full blend weight
+        sm.update(AnimInput { teleported: true, dt: 0.016, ..Default::default() });
+        assert_eq!(sm.state, AnimState::Idle);
+        assert!((sm.blend_alpha - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn anim_blend_weights_smooth_and_sum_to_one() {
+        let mut sm = AnimStateMachine::default();
+        assert!(sm.update(AnimInput { speed: 4.85, fwd_vel: 4.85, dt: 0.016, ..Default::default() }));
+        assert_eq!(sm.prev_state, AnimState::Idle);
+        assert_eq!(sm.state, AnimState::Run);
+
+        let mut last_curr = -1.0f32;
+        for _ in 0..15 {
+            let (pw, cw) = sm.blend_weights();
+            assert!((pw + cw - 1.0).abs() < 1e-5, "weights must sum to 1: {pw}+{cw}");
+            assert!(pw >= 0.0 && cw >= 0.0);
+            assert!(cw >= last_curr - 1e-5, "blend weight must be monotonic: {last_curr} -> {cw}");
+            last_curr = cw;
+            sm.update(AnimInput { speed: 4.85, fwd_vel: 4.85, dt: 0.016, ..Default::default() });
+        }
+        let (pw, cw) = sm.blend_weights();
+        assert!(pw < 1e-4 && (cw - 1.0).abs() < 1e-4, "cross-fade should complete cleanly");
+
+        // Mid-fade interrupt resets blend_alpha smoothly
+        assert!(sm.update(AnimInput { speed: 7.4, fwd_vel: 7.4, dt: 0.016, ..Default::default() }));
+        assert!(sm.blend_alpha < 0.25);
+        let (pw2, cw2) = sm.blend_weights();
+        assert!((pw2 + cw2 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn anim_speed_matching_and_directional_strafe_twist() {
+        let mut sm = AnimStateMachine::default();
+        // Normal run vs dash clamp
+        sm.update(AnimInput { speed: 4.85, fwd_vel: 4.85, dt: 0.016, ..Default::default() });
+        let run_rate = sm.playback_rate;
+        assert!(run_rate > 1.0 && run_rate <= 1.65, "run_rate={run_rate}");
+        assert_eq!(sm.dir_sign, 1.0);
+        assert!(sm.strafe_yaw.abs() < 1e-4);
+
+        sm.update(AnimInput { speed: 15.0, fwd_vel: 15.0, dt: 0.016, ..Default::default() });
+        assert_eq!(sm.state, AnimState::Sprint);
+        assert!(sm.playback_rate <= 1.65, "dash rate must clamp safely: {}", sm.playback_rate);
+
+        // Moving backward plays clip in reverse (dir_sign == -1.0)
+        let phase_before = sm.phase;
+        sm.update(AnimInput { speed: 4.85, fwd_vel: -4.85, dt: 0.02, ..Default::default() });
+        assert_eq!(sm.dir_sign, -1.0);
+        let _ = phase_before;
+
+        // Right strafe twists pelvis negative (toward character right -X), clamped within MAX_STRAFE_YAW_RAD
+        for _ in 0..30 {
+            sm.update(AnimInput { speed: 4.85, fwd_vel: 0.0, right_vel: 4.85, dt: 0.02, ..Default::default() });
+        }
+        assert!(sm.strafe_yaw < -0.35 && sm.strafe_yaw >= -MAX_STRAFE_YAW_RAD - 1e-4, "right strafe yaw={}", sm.strafe_yaw);
+
+        // Left strafe twists pelvis positive (toward character left +X)
+        for _ in 0..40 {
+            sm.update(AnimInput { speed: 4.85, fwd_vel: 0.0, right_vel: -4.85, dt: 0.02, ..Default::default() });
+        }
+        assert!(sm.strafe_yaw > 0.35 && sm.strafe_yaw <= MAX_STRAFE_YAW_RAD + 1e-4, "left strafe yaw={}", sm.strafe_yaw);
+
+        // Returning to idle eases strafe twist back to 0
+        for _ in 0..60 {
+            sm.update(AnimInput { speed: 0.0, fwd_vel: 0.0, right_vel: 0.0, dt: 0.02, ..Default::default() });
+        }
+        assert!(sm.strafe_yaw.abs() < 0.02, "idle strafe yaw should return to 0: {}", sm.strafe_yaw);
+    }
+
+    #[test]
+    fn pelvis_strafe_twist_keeps_upper_chest_aiming_forward() {
+        let glb = std::fs::read("assets/characters/player_soldier.glb").unwrap();
+        let asset = load_character_glb(&glb, None).unwrap();
+        let n = asset.nodes.len();
+        let mut lt = vec![[0.0f32; 3]; n];
+        let mut lr = vec![[0.0f32, 0.0, 0.0, 1.0]; n];
+        let mut ls = vec![[1.0f32; 3]; n];
+        let clip = asset.find_clip("run").unwrap();
+        asset.evaluate_clip_local_trs(Some(clip), 0.1, true, &mut lt, &mut lr, &mut ls);
+
+        let mut j_straight = [Mat4::identity(); MAX_JOINTS];
+        let mut j_twist = [Mat4::identity(); MAX_JOINTS];
+        asset.solve_skin_matrices(&lt, &lr, &ls, 0.0, &mut j_straight);
+        asset.solve_skin_matrices(&lt, &lr, &ls, 0.5, &mut j_twist);
+
+        let pelvis_j = asset.joints.iter().position(|&ni| Some(ni) == asset.pelvis_node).unwrap();
+        let s2_j = asset.joints.iter().position(|&ni| Some(ni) == asset.spine_02_node).unwrap();
+
+        // Pelvis must have rotated noticeably...
+        let mut pelvis_diff = 0.0f32;
+        for c in 0..3 {
+            for r in 0..3 {
+                pelvis_diff = pelvis_diff.max((j_straight[pelvis_j].0[c][r] - j_twist[pelvis_j].0[c][r]).abs());
+            }
+        }
+        assert!(pelvis_diff > 0.25, "pelvis should twist during strafe, diff={pelvis_diff}");
+
+        // ...while spine_02 rotation cancels back to match straight-ahead aim!
+        let mut s2_diff = 0.0f32;
+        for c in 0..3 {
+            for r in 0..3 {
+                s2_diff = s2_diff.max((j_straight[s2_j].0[c][r] - j_twist[s2_j].0[c][r]).abs());
+            }
+        }
+        assert!(s2_diff < 1e-3, "spine_02 must cancel strafe twist for aiming, diff={s2_diff}");
     }
 }

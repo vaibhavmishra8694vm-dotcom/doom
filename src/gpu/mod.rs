@@ -1717,13 +1717,15 @@ impl GpuRenderer {
             );
 
             set_diag_ctx(&diag, "render:character_prepare");
-            self.character.set_pose(
+            let render_char = self.character.prepare_animated(
+                &self.queue,
+                game.time,
                 game.player.x,
                 game.player.jump_z * 0.42,
+                game.player.jump_vz,
                 game.player.y,
                 game.camera_state.char_yaw,
             );
-            let render_char = self.character.prepare(&self.queue, game.time);
 
             let ibl_bg = &self.ibl.biome_groups[biome_index(biome)];
             let depth_view = match self.depth_target.as_ref() {

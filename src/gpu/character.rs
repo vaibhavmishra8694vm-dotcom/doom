@@ -1177,6 +1177,9 @@ impl CharacterRenderer {
     }
 
     pub fn set_asset(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, asset: CharacterAsset) {
+        // Flush any pending queue.write_texture copies targeting previous submesh
+        // textures before Drop calls Texture::destroy().
+        queue.submit(std::iter::empty());
         self.submeshes.clear(); // Drop impl destroys previous textures cleanly
         let submeshes = upload_submeshes(device, queue, &self.char_bgl, &self.skin_buf, &self.sampler, &asset);
         let (vb, ib, total_count) = upload_mesh_buffers(device, &asset);

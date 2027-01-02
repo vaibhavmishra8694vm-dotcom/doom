@@ -268,7 +268,6 @@ struct HdrTargets {
     bloom_a_view: wgpu::TextureView,
     bloom_b_tex: wgpu::Texture,
     bloom_b_view: wgpu::TextureView,
-    black_tex: wgpu::Texture,
     scene_w: u32,
     scene_h: u32,
     bloom_w: u32,
@@ -285,7 +284,6 @@ impl Drop for HdrTargets {
         self.hdr_tex.destroy();
         self.bloom_a_tex.destroy();
         self.bloom_b_tex.destroy();
-        self.black_tex.destroy();
     }
 }
 
@@ -428,6 +426,11 @@ pub struct GpuRenderer {
     quality: QualityPreset,
     scene_size: (u32, u32),
     hdr_targets: Option<HdrTargets>,
+    /// Persistent 1x1 zeroed dummy texture shared across HDR target rebuilds.
+    /// Declared after `hdr_targets` so bind groups drop before this texture/view.
+    #[allow(dead_code)]
+    black_tex: wgpu::Texture,
+    black_view: wgpu::TextureView,
     scene_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     globals_buf: wgpu::Buffer,
@@ -958,16 +961,18 @@ impl GpuRenderer {
         let blur_v_buf = mk_post_buf("doom-post-blur-v-u");
         let tonemap_buf = mk_post_buf("doom-post-tonemap-u");
 
+        let (black_tex, black_view) = Self::create_black_1x1_texture(&device, &queue, hdr_format);
+
         let hdr_targets = if hdr_enabled {
             Some(Self::build_hdr_targets(
                 &device,
-                &queue,
                 &post_bgl,
                 &post_sampler,
                 &bright_buf,
                 &blur_h_buf,
                 &blur_v_buf,
                 &tonemap_buf,
+                &black_view,
                 hdr_format,
                 scene_size.0,
                 scene_size.1,
@@ -1006,6 +1011,11 @@ impl GpuRenderer {
             initial_char,
         );
 
+        // Flush all initial queue.write_texture uploads (IBL, PBR, black_1x1, character)
+        // so immediate set_quality/resize/asset replacement cannot destroy a texture
+        // referenced by pending writes on the first Queue::submit.
+        queue.submit(std::iter::empty());
+
         set_diag_ctx(&diag, "init:complete");
 
         Ok(Self {
@@ -1023,6 +1033,8 @@ impl GpuRenderer {
             quality,
             scene_size,
             hdr_targets,
+            black_tex,
+            black_view,
             scene_pipeline,
             sky_pipeline,
             globals_buf,
@@ -1054,16 +1066,60 @@ impl GpuRenderer {
         })
     }
 
+    fn create_black_1x1_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("doom-black-1x1"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let bpp = format.block_copy_size(None).unwrap_or(8);
+        let zero_bytes = vec![0u8; bpp as usize];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &zero_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bpp),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_hdr_targets(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         post_bgl: &wgpu::BindGroupLayout,
         post_sampler: &wgpu::Sampler,
         bright_buf: &wgpu::Buffer,
         blur_h_buf: &wgpu::Buffer,
         blur_v_buf: &wgpu::Buffer,
         tonemap_buf: &wgpu::Buffer,
+        black_view: &wgpu::TextureView,
         hdr_format: wgpu::TextureFormat,
         scene_w: u32,
         scene_h: u32,
@@ -1076,43 +1132,6 @@ impl GpuRenderer {
         let (hdr_tex, hdr_view) = create_color_target(device, "doom-hdr-scene", scene_w, scene_h, hdr_format);
         let (bloom_a_tex, bloom_a_view) = create_color_target(device, "doom-bloom-a", bloom_w, bloom_h, hdr_format);
         let (bloom_b_tex, bloom_b_view) = create_color_target(device, "doom-bloom-b", bloom_w, bloom_h, hdr_format);
-
-        // 1x1 black dummy texture for Low quality (avoids NaN or uninitialized reads)
-        let black_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("doom-black-1x1"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: hdr_format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let zero_bytes = [0u8; 8];
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &black_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &zero_bytes,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(8),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        let black_view = black_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let mk_bg = |label: &str, buf: &wgpu::Buffer, src: &wgpu::TextureView, bloom: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1139,11 +1158,11 @@ impl GpuRenderer {
             })
         };
 
-        let bright_bg = mk_bg("doom-bright-bg", bright_buf, &hdr_view, &black_view);
-        let blur_h_bg = mk_bg("doom-blur-h-bg", blur_h_buf, &bloom_a_view, &black_view);
-        let blur_v_bg = mk_bg("doom-blur-v-bg", blur_v_buf, &bloom_b_view, &black_view);
+        let bright_bg = mk_bg("doom-bright-bg", bright_buf, &hdr_view, black_view);
+        let blur_h_bg = mk_bg("doom-blur-h-bg", blur_h_buf, &bloom_a_view, black_view);
+        let blur_v_bg = mk_bg("doom-blur-v-bg", blur_v_buf, &bloom_b_view, black_view);
         let tonemap_bloom_bg = mk_bg("doom-tonemap-bloom-bg", tonemap_buf, &hdr_view, &bloom_a_view);
-        let tonemap_nobloom_bg = mk_bg("doom-tonemap-nobloom-bg", tonemap_buf, &hdr_view, &black_view);
+        let tonemap_nobloom_bg = mk_bg("doom-tonemap-nobloom-bg", tonemap_buf, &hdr_view, black_view);
 
         HdrTargets {
             hdr_tex,
@@ -1152,7 +1171,6 @@ impl GpuRenderer {
             bloom_a_view,
             bloom_b_tex,
             bloom_b_view,
-            black_tex,
             scene_w,
             scene_h,
             bloom_w,
@@ -1166,8 +1184,9 @@ impl GpuRenderer {
     }
 
     fn rebuild_size_targets(&mut self, swap_width: u32, swap_height: u32) {
-        // Explicitly drop old targets first so their Drop impl calls Texture::destroy()
+        // Flush any pending queue writes before destroying old targets, and drop old targets
         // before allocating new buffers (prevents peak VRAM doubling across preset switches).
+        self.queue.submit(std::iter::empty());
         self.hdr_targets = None;
         self.depth_target = None;
         self.device.poll(wgpu::Maintain::Poll);
@@ -1224,13 +1243,13 @@ impl GpuRenderer {
             self.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let ht = Self::build_hdr_targets(
                 &self.device,
-                &self.queue,
                 &self.post_bgl,
                 &self.post_sampler,
                 &self.bright_buf,
                 &self.blur_h_buf,
                 &self.blur_v_buf,
                 &self.tonemap_buf,
+                &self.black_view,
                 self.hdr_format,
                 scene_size.0,
                 scene_size.1,
